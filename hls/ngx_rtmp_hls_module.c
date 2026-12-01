@@ -681,6 +681,21 @@ ngx_rtmp_hls_append_aud(ngx_rtmp_session_t *s, ngx_buf_t *out)
 
 
 static ngx_int_t
+ngx_rtmp_hls_append_hevc_aud(ngx_rtmp_session_t *s, ngx_buf_t *out)
+{
+    static u_char   aud_nal[] = { 0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50 };
+
+    if (out->last + sizeof(aud_nal) > out->end) {
+        return NGX_ERROR;
+    }
+
+    out->last = ngx_cpymem(out->last, aud_nal, sizeof(aud_nal));
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
 ngx_rtmp_hls_append_sps_pps(ngx_rtmp_session_t *s, ngx_buf_t *out)
 {
     ngx_rtmp_codec_ctx_t           *codec_ctx;
@@ -785,6 +800,99 @@ ngx_rtmp_hls_append_sps_pps(ngx_rtmp_session_t *s, ngx_buf_t *out)
 
         ngx_log_debug1(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
                        "hls: PPS number: %uz", nnals);
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_rtmp_hls_append_hevc_vps_sps_pps(ngx_rtmp_session_t *s, ngx_buf_t *out)
+{
+    ngx_rtmp_codec_ctx_t           *codec_ctx;
+    u_char                         *p;
+    ngx_chain_t                    *in;
+    ngx_rtmp_hls_ctx_t             *ctx;
+    uint8_t                         num_arrays, array_hdr, nal_type;
+    uint16_t                        num_nalus, rnum, len, rlen;
+    ngx_uint_t                      i, j;
+
+    ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_hls_module);
+    codec_ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
+
+    if (ctx == NULL || codec_ctx == NULL) {
+        return NGX_ERROR;
+    }
+
+    in = codec_ctx->hevc_header;
+    if (in == NULL) {
+        return NGX_ERROR;
+    }
+
+    p = in->buf->pos;
+
+    /*
+     * Skip 5-byte RTMP/E-RTMP header + 22 bytes of
+     * HEVCDecoderConfigurationRecord up to numOfArrays.
+     */
+    if (ngx_rtmp_hls_copy(s, NULL, &p, 27, &in) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (ngx_rtmp_hls_copy(s, &num_arrays, &p, 1, &in) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    for (i = 0; i < num_arrays; i++) {
+        if (ngx_rtmp_hls_copy(s, &array_hdr, &p, 1, &in) != NGX_OK) {
+            return NGX_ERROR;
+        }
+
+        nal_type = array_hdr & 0x3f;
+
+        if (ngx_rtmp_hls_copy(s, &rnum, &p, 2, &in) != NGX_OK) {
+            return NGX_ERROR;
+        }
+
+        ngx_rtmp_rmemcpy(&num_nalus, &rnum, 2);
+
+        for (j = 0; j < num_nalus; j++) {
+            if (ngx_rtmp_hls_copy(s, &rlen, &p, 2, &in) != NGX_OK) {
+                return NGX_ERROR;
+            }
+
+            ngx_rtmp_rmemcpy(&len, &rlen, 2);
+
+            if (nal_type == 32 || nal_type == 33 || nal_type == 34) {
+                if (out->end - out->last < 4) {
+                    ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                                  "hls: too small buffer for HEVC header NAL");
+                    return NGX_ERROR;
+                }
+
+                *out->last++ = 0;
+                *out->last++ = 0;
+                *out->last++ = 0;
+                *out->last++ = 1;
+
+                if (out->end - out->last < len) {
+                    ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                                  "hls: too small buffer for HEVC header NAL");
+                    return NGX_ERROR;
+                }
+
+                if (ngx_rtmp_hls_copy(s, out->last, &p, len, &in) != NGX_OK) {
+                    return NGX_ERROR;
+                }
+
+                out->last += len;
+
+            } else {
+                if (ngx_rtmp_hls_copy(s, NULL, &p, len, &in) != NGX_OK) {
+                    return NGX_ERROR;
+                }
+            }
+        }
     }
 
     return NGX_OK;
@@ -941,6 +1049,14 @@ ngx_rtmp_hls_open_fragment(ngx_rtmp_session_t *s, uint64_t ts,
         ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
                       "hls: failed to initialize hls encryption");
         return NGX_ERROR;
+    }
+
+    {
+        ngx_rtmp_codec_ctx_t  *codec_ctx;
+
+        codec_ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
+        ctx->file.hevc = (codec_ctx != NULL &&
+                          codec_ctx->video_codec_id == NGX_RTMP_VIDEO_HEVC);
     }
 
     if (ngx_rtmp_mpegts_open_file(&ctx->file, ctx->stream.data,
@@ -1742,7 +1858,9 @@ ngx_rtmp_hls_audio(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
      * do it in video handler
      */
 
-    ngx_rtmp_hls_update_fragment(s, pts, codec_ctx->avc_header == NULL, 2);
+    ngx_rtmp_hls_update_fragment(s, pts,
+                                 codec_ctx->avc_header == NULL &&
+                                 codec_ctx->hevc_header == NULL, 2);
 
     if (b->last + size > b->end) {
         ngx_rtmp_hls_flush_audio(s);
@@ -1844,12 +1962,14 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     ngx_rtmp_hls_ctx_t             *ctx;
     ngx_rtmp_codec_ctx_t           *codec_ctx;
     u_char                         *p;
-    uint8_t                         fmt, ftype, htype, nal_type, src_nal_type;
+    uint8_t                         ftype, nal_type, src_nal_type,
+                                    hevc_nal_hdr[2];
     uint32_t                        len, rlen;
     ngx_buf_t                       out, *b;
-    uint32_t                        cts;
+    int32_t                         cts;
+    ngx_rtmp_video_tag_t            vt;
     ngx_rtmp_mpegts_frame_t         frame;
-    ngx_uint_t                      nal_bytes;
+    ngx_uint_t                      nal_bytes, is_hevc;
     ngx_int_t                       aud_sent, sps_pps_sent, boundary;
     static u_char                   buffer[NGX_RTMP_HLS_BUFSIZE];
 
@@ -1860,47 +1980,51 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     codec_ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
 
     if (hacf == NULL || !hacf->hls || ctx == NULL || codec_ctx == NULL ||
-        codec_ctx->avc_header == NULL || h->mlen < 1)
+        h->mlen < 1)
     {
         return NGX_OK;
     }
 
-    /* Only H264 is supported */
-    if (codec_ctx->video_codec_id != NGX_RTMP_VIDEO_H264) {
+    is_hevc = (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_HEVC);
+
+    if (codec_ctx->video_codec_id != NGX_RTMP_VIDEO_H264 && !is_hevc) {
         return NGX_OK;
+    }
+
+    if ((is_hevc && codec_ctx->hevc_header == NULL) ||
+        (!is_hevc && codec_ctx->avc_header == NULL))
+    {
+        return NGX_OK;
+    }
+
+    /*
+     * Legacy FLV (5-byte header) or Enhanced RTMP (5 or 8 bytes);
+     * only packets carrying NAL units are of interest here.
+     */
+
+    if (ngx_rtmp_codec_parse_video_tag(in, &vt) != NGX_OK ||
+        vt.tag_type != NGX_RTMP_VIDEO_TAG_FRAMES)
+    {
+        return NGX_OK;
+    }
+
+    /* 1: keyframe, 2: inter frame, 3: disposable inter frame */
+    ftype = (uint8_t) vt.frame_type;
+
+    cts = vt.cts;
+
+    if (cts < 0) {
+        /* PTS must not precede DTS in MPEG-TS */
+        ngx_log_debug1(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
+                       "hls: negative composition time %D, clamped to 0",
+                       cts);
+        cts = 0;
     }
 
     p = in->buf->pos;
-    if (ngx_rtmp_hls_copy(s, &fmt, &p, 1, &in) != NGX_OK) {
+    if (ngx_rtmp_hls_copy(s, NULL, &p, vt.hdr_len, &in) != NGX_OK) {
         return NGX_ERROR;
     }
-
-    /* 1: keyframe (IDR)
-     * 2: inter frame
-     * 3: disposable inter frame */
-
-    ftype = (fmt & 0xf0) >> 4;
-
-    /* H264 HDR/PICT */
-
-    if (ngx_rtmp_hls_copy(s, &htype, &p, 1, &in) != NGX_OK) {
-        return NGX_ERROR;
-    }
-
-    /* proceed only with PICT */
-
-    if (htype != 1) {
-        return NGX_OK;
-    }
-
-    /* 3 bytes: decoder delay */
-
-    if (ngx_rtmp_hls_copy(s, &cts, &p, 3, &in) != NGX_OK) {
-        return NGX_ERROR;
-    }
-
-    cts = ((cts & 0x00FF0000) >> 16) | ((cts & 0x000000FF) << 16) |
-          (cts & 0x0000FF00);
 
     ngx_memzero(&out, sizeof(out));
 
@@ -1909,7 +2033,7 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     out.pos = out.start;
     out.last = out.pos;
 
-    nal_bytes = codec_ctx->avc_nal_bytes;
+    nal_bytes = is_hevc ? codec_ctx->hevc_nal_bytes : codec_ctx->avc_nal_bytes;
     aud_sent = 0;
     sps_pps_sent = 0;
 
@@ -1922,6 +2046,88 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
         ngx_rtmp_rmemcpy(&len, &rlen, nal_bytes);
 
         if (len == 0) {
+            continue;
+        }
+
+        if (is_hevc) {
+            if (len < 2) {
+                return NGX_OK;
+            }
+
+            if (ngx_rtmp_hls_copy(s, hevc_nal_hdr, &p, 2, &in) != NGX_OK) {
+                return NGX_OK;
+            }
+
+            nal_type = (hevc_nal_hdr[0] >> 1) & 0x3f;
+
+            ngx_log_debug2(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
+                           "hls: hevc NAL type=%ui, len=%uD",
+                           (ngx_uint_t) nal_type, len);
+
+            /* drop source AUD (35): we always write our own first */
+            if (nal_type == 35) {
+                if (ngx_rtmp_hls_copy(s, NULL, &p, len - 2, &in) != NGX_OK) {
+                    return NGX_ERROR;
+                }
+                continue;
+            }
+
+            /* AUD must be the first NAL unit of the access unit */
+            if (!aud_sent) {
+                if (ngx_rtmp_hls_append_hevc_aud(s, &out) != NGX_OK) {
+                    ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                                  "hls: error appending HEVC AUD NAL");
+                }
+                aud_sent = 1;
+            }
+
+            /*
+             * In-band SPS (33): the encoder repeats its parameter sets
+             * (VPS/SPS/PPS) itself; keep them, they may be newer than the
+             * cached sequence header, and skip injection for this AU.
+             */
+            if (nal_type == 33) {
+                sps_pps_sent = 1;
+            }
+
+            /* IRAP (BLA/IDR/CRA): make every keyframe self-contained */
+            if (nal_type >= 16 && nal_type <= 21 && !sps_pps_sent) {
+                if (ngx_rtmp_hls_append_hevc_vps_sps_pps(s, &out) != NGX_OK) {
+                    ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                                  "hls: error appending HEVC VPS/SPS/PPS");
+                }
+                sps_pps_sent = 1;
+            }
+
+            /* AnnexB prefix + 2-byte HEVC NAL header */
+            if (out.end - out.last < 6) {
+                ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                              "hls: not enough buffer for AnnexB prefix");
+                return NGX_OK;
+            }
+
+            if (out.last == out.pos) {
+                *out.last++ = 0;
+            }
+
+            *out.last++ = 0;
+            *out.last++ = 0;
+            *out.last++ = 1;
+            *out.last++ = hevc_nal_hdr[0];
+            *out.last++ = hevc_nal_hdr[1];
+
+            /* NAL body */
+            if (out.end - out.last < (ngx_int_t) (len - 2)) {
+                ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                              "hls: not enough buffer for NAL");
+                return NGX_OK;
+            }
+
+            if (ngx_rtmp_hls_copy(s, out.last, &p, len - 2, &in) != NGX_OK) {
+                return NGX_ERROR;
+            }
+
+            out.last += (len - 2);
             continue;
         }
 
@@ -2012,7 +2218,7 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
 
     frame.cc = ctx->video_cc;
     frame.dts = (uint64_t) h->timestamp * 90;
-    frame.pts = frame.dts + cts * 90;
+    frame.pts = frame.dts + (uint64_t) cts * 90;
     frame.pid = 0x100;
     frame.sid = 0xe0;
     frame.key = (ftype == 1);

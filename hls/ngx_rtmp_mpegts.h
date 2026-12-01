@@ -17,6 +17,7 @@ typedef struct {
     ngx_fd_t    fd;
     ngx_log_t  *log;
     unsigned    encrypt:1;
+    unsigned    hevc:1;
     unsigned    size:4;
     u_char      buf[16];
     u_char      iv[16];

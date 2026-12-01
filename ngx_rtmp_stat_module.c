@@ -407,6 +407,23 @@ ngx_rtmp_stat_get_avc_profile(ngx_uint_t p) {
 }
 
 
+static char *
+ngx_rtmp_stat_get_hevc_profile(ngx_uint_t p) {
+    switch (p) {
+        case 1:
+            return "Main";
+        case 2:
+            return "Main 10";
+        case 3:
+            return "Main Still Picture";
+        case 4:
+            return "Range Extensions";
+        default:
+            return "";
+    }
+}
+
+
 static void
 ngx_rtmp_stat_live(ngx_http_request_t *r, ngx_chain_t ***lll,
         ngx_rtmp_live_app_conf_t *lacf)
@@ -534,6 +551,28 @@ ngx_rtmp_stat_live(ngx_http_request_t *r, ngx_chain_t ***lll,
                     NGX_RTMP_STAT_L("<level>");
                     NGX_RTMP_STAT(buf, ngx_snprintf(buf, sizeof(buf),
                                   "%.1f", codec->avc_level / 10.) - buf);
+                    NGX_RTMP_STAT_L("</level>");
+                }
+                if (codec->hevc_profile_idc) {
+                    NGX_RTMP_STAT_L("<profile>");
+                    NGX_RTMP_STAT_CS(ngx_rtmp_stat_get_hevc_profile(
+                                                    codec->hevc_profile_idc));
+                    NGX_RTMP_STAT_L("</profile>");
+                    NGX_RTMP_STAT_L("<tier>");
+                    if (codec->hevc_tier_flag) {
+                        NGX_RTMP_STAT_L("High");
+                    } else {
+                        NGX_RTMP_STAT_L("Main");
+                    }
+                    NGX_RTMP_STAT_L("</tier>");
+                }
+                if (codec->video_ex_header) {
+                    NGX_RTMP_STAT_L("<enhanced_rtmp/>");
+                }
+                if (codec->hevc_level_idc) {
+                    NGX_RTMP_STAT_L("<level>");
+                    NGX_RTMP_STAT(buf, ngx_snprintf(buf, sizeof(buf),
+                                  "%.1f", codec->hevc_level_idc / 30.) - buf);
                     NGX_RTMP_STAT_L("</level>");
                 }
                 NGX_RTMP_STAT_L("</video>");

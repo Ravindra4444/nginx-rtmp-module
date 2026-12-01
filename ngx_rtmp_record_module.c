@@ -1123,40 +1123,52 @@ ngx_rtmp_record_node_av(ngx_rtmp_session_t *s, ngx_rtmp_record_rec_ctx_t *rctx,
             rctx->aac_header_sent = 1;
         }
 
-        /* AVC header */
-        if (!rctx->avc_header_sent && codec_ctx->avc_header &&
-           (rracf->flags & (NGX_RTMP_RECORD_VIDEO|
-                            NGX_RTMP_RECORD_KEYFRAMES)))
+        /* AVC/HEVC header */
         {
-            ngx_log_debug1(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
-                           "record: %V writing AVC header", &rracf->id);
+            ngx_chain_t *vheader =
+                (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_HEVC)
+                ? codec_ctx->hevc_header : codec_ctx->avc_header;
 
-            ch.type = NGX_RTMP_MSG_VIDEO;
-            ch.mlen = ngx_rtmp_record_get_chain_mlen(codec_ctx->avc_header);
-
-            if (ngx_rtmp_record_write_frame(s, rctx, &ch,
-                                            codec_ctx->avc_header, 0)
-                != NGX_OK)
+            if (!rctx->avc_header_sent && vheader &&
+               (rracf->flags & (NGX_RTMP_RECORD_VIDEO|
+                                NGX_RTMP_RECORD_KEYFRAMES)))
             {
-                return NGX_OK;
-            }
+                ngx_log_debug1(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
+                               "record: %V writing video codec header",
+                               &rracf->id);
 
-            rctx->avc_header_sent = 1;
+                ch.type = NGX_RTMP_MSG_VIDEO;
+                ch.mlen = ngx_rtmp_record_get_chain_mlen(vheader);
+
+                if (ngx_rtmp_record_write_frame(s, rctx, &ch,
+                                                vheader, 0)
+                    != NGX_OK)
+                {
+                    return NGX_OK;
+                }
+
+                rctx->avc_header_sent = 1;
+            }
         }
     }
 
     if (h->type == NGX_RTMP_MSG_VIDEO) {
-        if (codec_ctx && codec_ctx->video_codec_id == NGX_RTMP_VIDEO_H264 &&
+        if (codec_ctx &&
+            (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_H264 ||
+             codec_ctx->video_codec_id == NGX_RTMP_VIDEO_HEVC) &&
             !rctx->avc_header_sent)
         {
             ngx_log_debug1(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
-                           "record: %V skipping until H264 header", &rracf->id);
+                           "record: %V skipping until video codec header",
+                           &rracf->id);
             return NGX_OK;
         }
 
         if (ngx_rtmp_get_video_frame_type(in) == NGX_RTMP_VIDEO_KEY_FRAME &&
-            ((codec_ctx && codec_ctx->video_codec_id != NGX_RTMP_VIDEO_H264) ||
-             !ngx_rtmp_is_codec_header(in)))
+            ((codec_ctx &&
+              codec_ctx->video_codec_id != NGX_RTMP_VIDEO_H264 &&
+              codec_ctx->video_codec_id != NGX_RTMP_VIDEO_HEVC) ||
+             !ngx_rtmp_is_video_codec_header(in)))
         {
             rctx->video_key_sent = 1;
         }

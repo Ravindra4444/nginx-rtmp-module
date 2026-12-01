@@ -212,6 +212,63 @@ ngx_rtmp_dash_rename_file(u_char *src, u_char *dst)
 }
 
 
+/*
+ * RFC 6381 codec string:
+ *   H264: avc1.PPCCLL
+ *   HEVC: hvc1.[A-C]<profile>.<reversed compat flags>.<L|H><level>[.CC]*
+ *         (ISO/IEC 14496-15 Annex E)
+ */
+static void
+ngx_rtmp_dash_video_codec_string(ngx_rtmp_codec_ctx_t *codec_ctx,
+    u_char *buf, u_char *last)
+{
+    u_char      *p;
+    uint32_t     compat, rev;
+    ngx_uint_t   i, n;
+
+    static char *profile_space[] = { "", "A", "B", "C" };
+
+    if (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_HEVC) {
+
+        compat = codec_ctx->hevc_compat_flags;
+        rev = 0;
+
+        for (i = 0; i < 32; i++) {
+            rev = (rev << 1) | (compat & 1);
+            compat >>= 1;
+        }
+
+        p = ngx_slprintf(buf, last - 1, "hvc1.%s%ui.%uXi.%s%ui",
+                         profile_space[codec_ctx->hevc_profile_space & 0x03],
+                         codec_ctx->hevc_profile_idc,
+                         (ngx_uint_t) rev,
+                         codec_ctx->hevc_tier_flag ? "H" : "L",
+                         codec_ctx->hevc_level_idc);
+
+        /* constraint bytes, trailing zero bytes omitted */
+
+        for (n = 6; n > 0 && codec_ctx->hevc_constraint_flags[n - 1] == 0;
+             n--)
+        {
+            /* void */
+        }
+
+        for (i = 0; i < n; i++) {
+            p = ngx_slprintf(p, last - 1, ".%02uXi",
+                             (ngx_uint_t) codec_ctx->hevc_constraint_flags[i]);
+        }
+
+    } else {
+        p = ngx_slprintf(buf, last - 1, "avc1.%02uxi%02uxi%02uxi",
+                         codec_ctx->avc_profile,
+                         codec_ctx->avc_compat,
+                         codec_ctx->avc_level);
+    }
+
+    *p = '\0';
+}
+
+
 static ngx_int_t
 ngx_rtmp_dash_write_playlist(ngx_rtmp_session_t *s)
 {
@@ -228,6 +285,7 @@ ngx_rtmp_dash_write_playlist(ngx_rtmp_session_t *s)
     ngx_rtmp_dash_app_conf_t  *dacf;
 
     static u_char              buffer[NGX_RTMP_DASH_BUFSIZE];
+    static u_char              vcodec[64];
     static u_char              start_time[sizeof("1970-09-28T12:00:00Z")];
     static u_char              pub_time[sizeof("1970-09-28T12:00:00Z")];
 
@@ -277,9 +335,9 @@ ngx_rtmp_dash_write_playlist(ngx_rtmp_session_t *s)
     "        maxHeight=\"%ui\"\n"                                              \
     "        maxFrameRate=\"%ui\">\n"                                          \
     "      <Representation\n"                                                  \
-    "          id=\"%V_H264\"\n"                                               \
+    "          id=\"%V_%s\"\n"                                                 \
     "          mimeType=\"video/mp4\"\n"                                       \
-    "          codecs=\"avc1.%02uxi%02uxi%02uxi\"\n"                           \
+    "          codecs=\"%s\"\n"                                                \
     "          width=\"%ui\"\n"                                                \
     "          height=\"%ui\"\n"                                               \
     "          frameRate=\"%ui\"\n"                                            \
@@ -372,14 +430,17 @@ ngx_rtmp_dash_write_playlist(ngx_rtmp_session_t *s)
     sep = (dacf->nested ? "" : "-");
 
     if (ctx->has_video) {
+        ngx_rtmp_dash_video_codec_string(codec_ctx, vcodec,
+                                         vcodec + sizeof(vcodec));
+
         p = ngx_slprintf(buffer, last, NGX_RTMP_DASH_MANIFEST_VIDEO,
                          codec_ctx->width,
                          codec_ctx->height,
                          codec_ctx->frame_rate,
                          &ctx->name,
-                         codec_ctx->avc_profile,
-                         codec_ctx->avc_compat,
-                         codec_ctx->avc_level,
+                         codec_ctx->video_codec_id == NGX_RTMP_VIDEO_HEVC
+                         ? "HEVC" : "H264",
+                         vcodec,
                          codec_ctx->width,
                          codec_ctx->height,
                          codec_ctx->frame_rate,
@@ -1153,9 +1214,9 @@ static ngx_int_t
 ngx_rtmp_dash_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     ngx_chain_t *in)
 {
-    u_char                    *p;
-    uint8_t                    ftype, htype;
+    uint8_t                    ftype;
     uint32_t                   delay;
+    ngx_rtmp_video_tag_t       vt;
     ngx_rtmp_dash_ctx_t       *ctx;
     ngx_rtmp_codec_ctx_t      *codec_ctx;
     ngx_rtmp_dash_app_conf_t  *dacf;
@@ -1165,42 +1226,49 @@ ngx_rtmp_dash_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     codec_ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
 
     if (dacf == NULL || !dacf->dash || ctx == NULL || codec_ctx == NULL ||
-        codec_ctx->avc_header == NULL || h->mlen < 5)
+        h->mlen < 5)
     {
         return NGX_OK;
     }
 
-    /* Only H264 is supported */
+    /* H264 and HEVC are supported */
 
-    if (codec_ctx->video_codec_id != NGX_RTMP_VIDEO_H264) {
+    if (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_H264) {
+        if (codec_ctx->avc_header == NULL) {
+            return NGX_OK;
+        }
+
+    } else if (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_HEVC) {
+        if (codec_ctx->hevc_header == NULL) {
+            return NGX_OK;
+        }
+
+    } else {
         return NGX_OK;
     }
 
-    if (in->buf->last - in->buf->pos < 5) {
+    /* legacy FLV (5-byte header) or Enhanced RTMP (5 or 8 bytes) */
+
+    if (ngx_rtmp_codec_parse_video_tag(in, &vt) != NGX_OK ||
+        vt.tag_type != NGX_RTMP_VIDEO_TAG_FRAMES)
+    {
+        return NGX_OK;
+    }
+
+    if ((size_t) (in->buf->last - in->buf->pos) < vt.hdr_len) {
         return NGX_ERROR;
     }
 
-    ftype = (in->buf->pos[0] & 0xf0) >> 4;
+    ftype = (uint8_t) vt.frame_type;
 
-    /* skip AVC config */
-
-    htype = in->buf->pos[1];
-    if (htype != 1) {
-        return NGX_OK;
-    }
-
-    p = (u_char *) &delay;
-
-    p[0] = in->buf->pos[4];
-    p[1] = in->buf->pos[3];
-    p[2] = in->buf->pos[2];
-    p[3] = 0;
+    /* PTS must not precede DTS */
+    delay = vt.cts > 0 ? (uint32_t) vt.cts : 0;
 
     ctx->has_video = 1;
 
-    /* skip RTMP & H264 headers */
+    /* skip RTMP & H264/HEVC headers */
 
-    in->buf->pos += 5;
+    in->buf->pos += vt.hdr_len;
 
     return ngx_rtmp_dash_append(s, in, &ctx->video, ftype == 1, h->timestamp,
                                 delay);

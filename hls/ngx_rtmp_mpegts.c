@@ -157,6 +157,19 @@ ngx_rtmp_mpegts_write_file(ngx_rtmp_mpegts_file_t *file, u_char *in,
 static ngx_int_t
 ngx_rtmp_mpegts_write_header(ngx_rtmp_mpegts_file_t *file)
 {
+    if (file->hevc) {
+        u_char  hdr[sizeof(ngx_rtmp_mpegts_header)];
+
+        ngx_memcpy(hdr, ngx_rtmp_mpegts_header, sizeof(hdr));
+        hdr[205] = 0x24; /* HEVC stream_type in PMT */
+        hdr[215] = 0xc7;
+        hdr[216] = 0x72;
+        hdr[217] = 0xb7;
+        hdr[218] = 0xcb;
+
+        return ngx_rtmp_mpegts_write_file(file, hdr, sizeof(hdr));
+    }
+
     return ngx_rtmp_mpegts_write_file(file, ngx_rtmp_mpegts_header,
                                       sizeof(ngx_rtmp_mpegts_header));
 }

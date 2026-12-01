@@ -30,6 +30,12 @@ static void ngx_rtmp_codec_parse_aac_header(ngx_rtmp_session_t *s,
        ngx_chain_t *in);
 static void ngx_rtmp_codec_parse_avc_header(ngx_rtmp_session_t *s,
        ngx_chain_t *in);
+static void ngx_rtmp_codec_parse_hevc_header(ngx_rtmp_session_t *s,
+       ngx_chain_t *in);
+static void ngx_rtmp_codec_parse_hevc_sps(ngx_rtmp_session_t *s,
+       u_char *nal, size_t len);
+static size_t ngx_rtmp_codec_linearize(ngx_chain_t *in, u_char *buf,
+       size_t size);
 #if (NGX_DEBUG)
 static void ngx_rtmp_codec_dump_header(ngx_rtmp_session_t *s, const char *type,
        ngx_chain_t *in);
@@ -122,6 +128,11 @@ video_codecs[] = {
     "On2-VP6-Alpha",
     "ScreenVideo2",
     "H264",
+    "",
+    "",
+    "",
+    "",
+    "HEVC",
 };
 
 
@@ -176,6 +187,11 @@ ngx_rtmp_codec_disconnect(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
         ctx->avc_header = NULL;
     }
 
+    if (ctx->hevc_header) {
+        ngx_rtmp_free_shared_chain(cscf, ctx->hevc_header);
+        ctx->hevc_header = NULL;
+    }
+
     if (ctx->aac_header) {
         ngx_rtmp_free_shared_chain(cscf, ctx->aac_header);
         ctx->aac_header = NULL;
@@ -198,6 +214,7 @@ ngx_rtmp_codec_av(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     ngx_rtmp_codec_ctx_t               *ctx;
     ngx_chain_t                       **header;
     uint8_t                             fmt;
+    ngx_rtmp_video_tag_t                vt;
     static ngx_uint_t                   sample_rates[] =
                                         { 5512, 11025, 22050, 44100 };
 
@@ -226,16 +243,31 @@ ngx_rtmp_codec_av(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
             ctx->sample_rate = sample_rates[(fmt & 0x0c) >> 2];
         }
     } else {
-        ctx->video_codec_id = (fmt & 0x0f);
+        if (ngx_rtmp_codec_parse_video_tag(in, &vt) != NGX_OK) {
+            return NGX_OK;
+        }
+
+        /*
+         * E-RTMP multitrack/ModEx packets carry no FourCC at bytes 1..4
+         * (fourcc == 0); keep the codec detected from regular packets.
+         */
+        if (!vt.ex_header || vt.fourcc) {
+            ctx->video_codec_id = vt.codec_id;
+            ctx->video_ex_header = vt.ex_header;
+        }
+
+        if (vt.tag_type != NGX_RTMP_VIDEO_TAG_HEADER) {
+            return NGX_OK;
+        }
     }
 
-    /* save AVC/AAC header */
+    /* save AVC/HEVC/AAC header */
     if (in->buf->last - in->buf->pos < 3) {
         return NGX_OK;
     }
 
     /* no conf */
-    if (!ngx_rtmp_is_codec_header(in)) {
+    if (h->type == NGX_RTMP_MSG_AUDIO && !ngx_rtmp_is_codec_header(in)) {
         return NGX_OK;
     }
 
@@ -249,8 +281,41 @@ ngx_rtmp_codec_av(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
         }
     } else {
         if (ctx->video_codec_id == NGX_RTMP_VIDEO_H264) {
+
+            /* codec switched HEVC -> H264 on the same session */
+            if (ctx->hevc_header) {
+                ngx_rtmp_free_shared_chain(cscf, ctx->hevc_header);
+                ctx->hevc_header = NULL;
+            }
+
+            ctx->hevc_profile_space = 0;
+            ctx->hevc_tier_flag = 0;
+            ctx->hevc_profile_idc = 0;
+            ctx->hevc_level_idc = 0;
+            ctx->hevc_nal_bytes = 0;
+            ctx->hevc_compat_flags = 0;
+            ngx_memzero(ctx->hevc_constraint_flags,
+                        sizeof(ctx->hevc_constraint_flags));
+
             header = &ctx->avc_header;
             ngx_rtmp_codec_parse_avc_header(s, in);
+
+        } else if (ctx->video_codec_id == NGX_RTMP_VIDEO_HEVC) {
+
+            /* codec switched H264 -> HEVC on the same session */
+            if (ctx->avc_header) {
+                ngx_rtmp_free_shared_chain(cscf, ctx->avc_header);
+                ctx->avc_header = NULL;
+            }
+
+            ctx->avc_profile = 0;
+            ctx->avc_compat = 0;
+            ctx->avc_level = 0;
+            ctx->avc_nal_bytes = 0;
+            ctx->avc_ref_frames = 0;
+
+            header = &ctx->hevc_header;
+            ngx_rtmp_codec_parse_hevc_header(s, in);
         }
     }
 
@@ -533,6 +598,360 @@ ngx_rtmp_codec_parse_avc_header(ngx_rtmp_session_t *s, ngx_chain_t *in)
 }
 
 
+ngx_int_t
+ngx_rtmp_codec_parse_video_tag(ngx_chain_t *in, ngx_rtmp_video_tag_t *t)
+{
+    u_char        hdr[8];
+    size_t        n, len;
+    uint32_t      cts;
+    ngx_uint_t    ptype;
+    ngx_chain_t  *cl;
+
+    ngx_memzero(t, sizeof(*t));
+
+    /* gather up to 8 header bytes; they may span chain links */
+
+    n = 0;
+
+    for (cl = in; cl && n < sizeof(hdr); cl = cl->next) {
+        len = ngx_min((size_t) (cl->buf->last - cl->buf->pos),
+                      sizeof(hdr) - n);
+        ngx_memcpy(hdr + n, cl->buf->pos, len);
+        n += len;
+    }
+
+    if (n < 1) {
+        return NGX_ERROR;
+    }
+
+    t->tag_type = NGX_RTMP_VIDEO_TAG_OTHER;
+    cts = 0;
+
+    if ((hdr[0] & 0x80) == 0) {
+
+        /* legacy FLV VIDEODATA */
+
+        t->frame_type = (hdr[0] & 0xf0) >> 4;
+        t->codec_id = hdr[0] & 0x0f;
+        t->hdr_len = 1;
+
+        if (t->codec_id != NGX_RTMP_VIDEO_H264 &&
+            t->codec_id != NGX_RTMP_VIDEO_HEVC)
+        {
+            /* other legacy codecs have no packet type / cts */
+            return NGX_OK;
+        }
+
+        if (n < 5) {
+            return NGX_ERROR;
+        }
+
+        if (hdr[1] <= NGX_RTMP_VIDEO_TAG_END) {
+            t->tag_type = hdr[1];
+        }
+
+        cts = ((uint32_t) hdr[2] << 16) | ((uint32_t) hdr[3] << 8) | hdr[4];
+        t->hdr_len = 5;
+
+    } else {
+
+        /* Enhanced RTMP */
+
+        t->ex_header = 1;
+        t->frame_type = (hdr[0] & 0x70) >> 4;
+        ptype = hdr[0] & 0x0f;
+        t->hdr_len = 1;
+
+        if (ptype == 6 || ptype == 7) {
+            /* Multitrack / ModEx: different layout, not supported */
+            return NGX_OK;
+        }
+
+        if (n < 5) {
+            return NGX_ERROR;
+        }
+
+        t->fourcc = ((uint32_t) hdr[1] << 24) | ((uint32_t) hdr[2] << 16) |
+                    ((uint32_t) hdr[3] << 8) | hdr[4];
+
+        switch (t->fourcc) {
+        case NGX_RTMP_FOURCC_HVC1:
+            t->codec_id = NGX_RTMP_VIDEO_HEVC;
+            break;
+        case NGX_RTMP_FOURCC_AVC1:
+            t->codec_id = NGX_RTMP_VIDEO_H264;
+            break;
+        default:
+            t->codec_id = 0;    /* av01, vp09, ...: pass-through only */
+        }
+
+        t->hdr_len = 5;
+
+        switch (ptype) {
+
+        case 0: /* SequenceStart */
+            t->tag_type = NGX_RTMP_VIDEO_TAG_HEADER;
+            break;
+
+        case 1: /* CodedFrames: SI24 composition time follows */
+            if (n < 8) {
+                return NGX_ERROR;
+            }
+
+            cts = ((uint32_t) hdr[5] << 16) | ((uint32_t) hdr[6] << 8)
+                  | hdr[7];
+            t->hdr_len = 8;
+            t->tag_type = NGX_RTMP_VIDEO_TAG_FRAMES;
+            break;
+
+        case 2: /* SequenceEnd */
+            t->tag_type = NGX_RTMP_VIDEO_TAG_END;
+            break;
+
+        case 3: /* CodedFramesX: composition time is zero */
+            t->tag_type = NGX_RTMP_VIDEO_TAG_FRAMES;
+            break;
+        }
+    }
+
+    /* composition time is a signed 24-bit integer */
+    t->cts = (cts & 0x800000) ? (int32_t) (cts | 0xff000000) : (int32_t) cts;
+
+    return NGX_OK;
+}
+
+
+static size_t
+ngx_rtmp_codec_linearize(ngx_chain_t *in, u_char *buf, size_t size)
+{
+    size_t  n, len;
+
+    for (n = 0; in && n < size; in = in->next) {
+        len = ngx_min((size_t) (in->buf->last - in->buf->pos), size - n);
+        ngx_memcpy(buf + n, in->buf->pos, len);
+        n += len;
+    }
+
+    return n;
+}
+
+
+static void
+ngx_rtmp_codec_parse_hevc_header(ngx_rtmp_session_t *s, ngx_chain_t *in)
+{
+    u_char                 *p, *last;
+    size_t                  n, nal_len;
+    ngx_uint_t              i, j, narrays, nnalus, type, sps_found;
+    ngx_rtmp_codec_ctx_t   *ctx;
+    static u_char           buf[8192];
+
+#if (NGX_DEBUG)
+    ngx_rtmp_codec_dump_header(s, "hevc", in);
+#endif
+
+    ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
+
+    /*
+     * Both legacy FLV HEVC (codec_id=12, pkt_type=0, 3-byte cts=0) and
+     * E-RTMP SequenceStart (0x80|frame_type<<4, "hvc1") have a 5-byte
+     * header before HEVCDecoderConfigurationRecord (ISO/IEC 14496-15).
+     * The record may span several chain links, so copy it out first.
+     */
+
+    n = ngx_rtmp_codec_linearize(in, buf, sizeof(buf));
+
+    if (n < 5 + 23) {
+        ngx_log_error(NGX_LOG_INFO, s->connection->log, 0,
+                      "codec: hevc header too short: %uz", n);
+        return;
+    }
+
+    p = buf + 5;
+    last = buf + n;
+
+    /* p[0]: configurationVersion */
+
+    ctx->hevc_profile_space = (p[1] >> 6) & 0x03;
+    ctx->hevc_tier_flag     = (p[1] >> 5) & 0x01;
+    ctx->hevc_profile_idc   =  p[1] & 0x1f;
+
+    ctx->hevc_compat_flags = ((uint32_t) p[2] << 24) | ((uint32_t) p[3] << 16)
+                             | ((uint32_t) p[4] << 8) | p[5];
+
+    ngx_memcpy(ctx->hevc_constraint_flags, &p[6], 6);
+
+    ctx->hevc_level_idc = p[12];
+
+    /* p[13..20]: segmentation, parallelism, chroma, bit depths, fps */
+
+    ctx->hevc_nal_bytes = (p[21] & 0x03) + 1;
+
+    narrays = p[22];
+    p += 23;
+
+    /* find the SPS to get the picture size */
+
+    sps_found = 0;
+
+    for (i = 0; i < narrays && !sps_found; i++) {
+
+        if (last - p < 3) {
+            break;
+        }
+
+        type = p[0] & 0x3f;
+        nnalus = ((ngx_uint_t) p[1] << 8) | p[2];
+        p += 3;
+
+        for (j = 0; j < nnalus; j++) {
+
+            if (last - p < 2) {
+                goto done;
+            }
+
+            nal_len = ((size_t) p[0] << 8) | p[1];
+            p += 2;
+
+            if ((size_t) (last - p) < nal_len) {
+                goto done;
+            }
+
+            if (type == 33 && !sps_found) {
+                ngx_rtmp_codec_parse_hevc_sps(s, p, nal_len);
+                sps_found = 1;
+            }
+
+            p += nal_len;
+        }
+    }
+
+done:
+
+    ngx_log_debug7(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
+                   "codec: hevc header "
+                   "profile_space=%ui, tier=%ui, profile=%ui, "
+                   "level=%ui, nal_bytes=%ui, width=%ui, height=%ui",
+                   ctx->hevc_profile_space, ctx->hevc_tier_flag,
+                   ctx->hevc_profile_idc, ctx->hevc_level_idc,
+                   ctx->hevc_nal_bytes, ctx->width, ctx->height);
+}
+
+
+static void
+ngx_rtmp_codec_parse_hevc_sps(ngx_rtmp_session_t *s, u_char *nal, size_t len)
+{
+    size_t                  i, n;
+    ngx_uint_t              zeros, max_sub_layers, chroma, width, height,
+                            left, right, top, bottom, sub_w, sub_h;
+    ngx_uint_t              profile_present[8], level_present[8];
+    ngx_rtmp_codec_ctx_t   *ctx;
+    ngx_rtmp_bit_reader_t   br;
+    static u_char           rbsp[1024];
+
+    ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
+
+    /* strip emulation prevention bytes: 00 00 03 -> 00 00 */
+
+    for (i = 0, n = 0, zeros = 0; i < len && n < sizeof(rbsp); i++) {
+
+        if (zeros >= 2 && nal[i] == 0x03) {
+            zeros = 0;
+            continue;
+        }
+
+        rbsp[n++] = nal[i];
+        zeros = (nal[i] == 0) ? zeros + 1 : 0;
+    }
+
+    if (n < 3) {
+        return;
+    }
+
+    /* skip the 2-byte NAL unit header */
+    ngx_rtmp_bit_init_reader(&br, rbsp + 2, rbsp + n);
+
+    /* sps_video_parameter_set_id */
+    ngx_rtmp_bit_read(&br, 4);
+
+    max_sub_layers = (ngx_uint_t) ngx_rtmp_bit_read(&br, 3);
+
+    /* sps_temporal_id_nesting_flag */
+    ngx_rtmp_bit_read(&br, 1);
+
+    /*
+     * profile_tier_level(1, sps_max_sub_layers_minus1):
+     * general profile/tier/compat/constraints = 88 bits, level = 8 bits
+     */
+    ngx_rtmp_bit_read(&br, 44);
+    ngx_rtmp_bit_read(&br, 44);
+    ngx_rtmp_bit_read(&br, 8);
+
+    for (i = 0; i < max_sub_layers; i++) {
+        profile_present[i] = (ngx_uint_t) ngx_rtmp_bit_read(&br, 1);
+        level_present[i] = (ngx_uint_t) ngx_rtmp_bit_read(&br, 1);
+    }
+
+    if (max_sub_layers > 0) {
+        for (i = max_sub_layers; i < 8; i++) {
+            /* reserved_zero_2bits */
+            ngx_rtmp_bit_read(&br, 2);
+        }
+    }
+
+    for (i = 0; i < max_sub_layers; i++) {
+        if (profile_present[i]) {
+            ngx_rtmp_bit_read(&br, 44);
+            ngx_rtmp_bit_read(&br, 44);
+        }
+
+        if (level_present[i]) {
+            ngx_rtmp_bit_read(&br, 8);
+        }
+    }
+
+    /* sps_seq_parameter_set_id */
+    ngx_rtmp_bit_read_golomb(&br);
+
+    chroma = (ngx_uint_t) ngx_rtmp_bit_read_golomb(&br);
+
+    if (chroma == 3) {
+        /* separate_colour_plane_flag */
+        if (ngx_rtmp_bit_read(&br, 1)) {
+            chroma = 0;
+        }
+    }
+
+    width = (ngx_uint_t) ngx_rtmp_bit_read_golomb(&br);
+    height = (ngx_uint_t) ngx_rtmp_bit_read_golomb(&br);
+
+    /* conformance_window_flag */
+    if (ngx_rtmp_bit_read(&br, 1)) {
+        left = (ngx_uint_t) ngx_rtmp_bit_read_golomb(&br);
+        right = (ngx_uint_t) ngx_rtmp_bit_read_golomb(&br);
+        top = (ngx_uint_t) ngx_rtmp_bit_read_golomb(&br);
+        bottom = (ngx_uint_t) ngx_rtmp_bit_read_golomb(&br);
+
+        sub_w = (chroma == 1 || chroma == 2) ? 2 : 1;
+        sub_h = (chroma == 1) ? 2 : 1;
+
+        if (sub_w * (left + right) < width && sub_h * (top + bottom) < height)
+        {
+            width -= sub_w * (left + right);
+            height -= sub_h * (top + bottom);
+        }
+    }
+
+    if (ngx_rtmp_bit_read_err(&br) || width == 0 || height == 0) {
+        ngx_log_error(NGX_LOG_INFO, s->connection->log, 0,
+                      "codec: failed to parse hevc sps");
+        return;
+    }
+
+    ctx->width = width;
+    ctx->height = height;
+}
+
+
 #if (NGX_DEBUG)
 static void
 ngx_rtmp_codec_dump_header(ngx_rtmp_session_t *s, const char *type,
@@ -664,7 +1083,12 @@ ngx_rtmp_codec_reconstruct_meta(ngx_rtmp_session_t *s)
     v.duration = ctx->duration;
     v.frame_rate = ctx->frame_rate;
     v.video_data_rate = ctx->video_data_rate;
-    v.video_codec_id = ctx->video_codec_id;
+    /*
+     * keep the publisher's original id (e.g. the 'hvc1' FourCC number from
+     * an E-RTMP publisher) so players see consistent metadata and frames
+     */
+    v.video_codec_id = ctx->meta_video_codec_id ? ctx->meta_video_codec_id
+                                                : ctx->video_codec_id;
     v.audio_data_rate = ctx->audio_data_rate;
     v.audio_codec_id = ctx->audio_codec_id;
     ngx_memcpy(v.profile, ctx->profile, sizeof(ctx->profile));
@@ -859,7 +1283,19 @@ ngx_rtmp_codec_meta_data(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     ctx->duration = (ngx_uint_t) v.duration;
     ctx->frame_rate = (ngx_uint_t) v.frame_rate;
     ctx->video_data_rate = (ngx_uint_t) v.video_data_rate;
-    ctx->video_codec_id = (ngx_uint_t) v.video_codec_id_n;
+    ctx->meta_video_codec_id = (ngx_uint_t) v.video_codec_id_n;
+
+    /* E-RTMP publishers send the FourCC as a number, e.g. 'hvc1' */
+    switch (ctx->meta_video_codec_id) {
+    case NGX_RTMP_FOURCC_HVC1:
+        ctx->video_codec_id = NGX_RTMP_VIDEO_HEVC;
+        break;
+    case NGX_RTMP_FOURCC_AVC1:
+        ctx->video_codec_id = NGX_RTMP_VIDEO_H264;
+        break;
+    default:
+        ctx->video_codec_id = ctx->meta_video_codec_id;
+    }
     ctx->audio_data_rate = (ngx_uint_t) v.audio_data_rate;
     ctx->audio_codec_id = (v.audio_codec_id_n == -1
             ? 0 : v.audio_codec_id_n == 0

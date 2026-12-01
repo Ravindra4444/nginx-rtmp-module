@@ -536,6 +536,57 @@ ngx_rtmp_mp4_write_avcc(ngx_rtmp_session_t *s, ngx_buf_t *b)
 
 
 static ngx_int_t
+ngx_rtmp_mp4_write_hvcc(ngx_rtmp_session_t *s, ngx_buf_t *b)
+{
+    u_char                *pos, *p;
+    size_t                 skip, len;
+    ngx_chain_t           *in;
+    ngx_rtmp_codec_ctx_t  *codec_ctx;
+
+    codec_ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
+
+    if (codec_ctx == NULL || codec_ctx->hevc_header == NULL) {
+        return NGX_ERROR;
+    }
+
+    pos = ngx_rtmp_mp4_start_box(b, "hvcC");
+
+    /*
+     * Copy HEVCDecoderConfigurationRecord as is, skipping the 5-byte
+     * RTMP header (legacy: fmt, pkt type, cts; E-RTMP: fmt, FourCC).
+     * The record may span several chain links.
+     */
+
+    skip = 5;
+
+    for (in = codec_ctx->hevc_header; in; in = in->next) {
+        p = in->buf->pos;
+        len = in->buf->last - p;
+
+        if (skip >= len) {
+            skip -= len;
+            continue;
+        }
+
+        p += skip;
+        len -= skip;
+        skip = 0;
+
+        ngx_rtmp_mp4_data(b, p, len);
+    }
+
+    if (skip) {
+        ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                      "dash: invalid hvcc received");
+    }
+
+    ngx_rtmp_mp4_update_box_size(b, pos);
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
 ngx_rtmp_mp4_write_video(ngx_rtmp_session_t *s, ngx_buf_t *b)
 {
     u_char                *pos;
@@ -543,7 +594,10 @@ ngx_rtmp_mp4_write_video(ngx_rtmp_session_t *s, ngx_buf_t *b)
 
     codec_ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
 
-    pos = ngx_rtmp_mp4_start_box(b, "avc1");
+    /* 'hvc1': parameter sets in hvcC (required by Apple players) */
+    pos = ngx_rtmp_mp4_start_box(b,
+                    codec_ctx->video_codec_id == NGX_RTMP_VIDEO_HEVC
+                    ? "hvc1" : "avc1");
 
     /* reserved */
     ngx_rtmp_mp4_field_32(b, 0);
@@ -589,7 +643,12 @@ ngx_rtmp_mp4_write_video(ngx_rtmp_session_t *s, ngx_buf_t *b)
     ngx_rtmp_mp4_field_16(b, 0x18);
     ngx_rtmp_mp4_field_16(b, 0xffff);
 
-    ngx_rtmp_mp4_write_avcc(s, b);
+    if (codec_ctx->video_codec_id == NGX_RTMP_VIDEO_HEVC) {
+        ngx_rtmp_mp4_write_hvcc(s, b);
+
+    } else {
+        ngx_rtmp_mp4_write_avcc(s, b);
+    }
 
     ngx_rtmp_mp4_update_box_size(b, pos);
 
