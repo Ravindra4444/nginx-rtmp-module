@@ -1,0 +1,850 @@
+#!/usr/bin/env bash
+#
+# streamer: nginx (apt) + H.265-capable nginx-rtmp-module + RTSP camera relays
+#           + 15-minute MP4 recordings + optional cloud upload (rclone).
+#
+# Works on Debian/Ubuntu/Raspberry Pi OS, amd64 / arm64 / armhf.
+#
+#   sudo ./deploy/streamer.sh install            # first time (run from the repo clone)
+#   sudo streamer add-camera cam1 'rtsp://user:pass@192.168.1.64:554/Streaming/Channels/101'
+#   sudo streamer status
+#   sudo streamer help                           # all commands
+#
+# See docs/STREAMER-INSTALL.md for the full explanation.
+
+set -euo pipefail
+
+CONF_DIR=/etc/streamer
+CONF=${STREAMER_CONF:-$CONF_DIR/streamer.conf}
+CAM_DIR=$CONF_DIR/cameras
+OPT=/opt/streamer
+SELF_DST=/usr/local/sbin/streamer
+UNIT_DIR=/etc/systemd/system
+RTMP_CONF=/etc/nginx/streamer-rtmp.conf
+NGINX_CONF=/etc/nginx/nginx.conf
+MOD_NAME=ngx_rtmp_module.so
+DEFAULT_REPO=https://github.com/Ravindra4444/nginx-rtmp-module.git
+DEFAULT_BRANCH=master
+
+# ------------------------------------------------------------------ helpers
+log()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33mwarn:\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+
+need_root() { [ "$(id -u)" -eq 0 ] || die "run with sudo"; }
+
+script_path() { readlink -f "${BASH_SOURCE[0]}"; }
+
+# defaults, then /etc/streamer/streamer.conf overrides them
+load_conf() {
+    MODULE_SRC=""
+    REPO=$DEFAULT_REPO
+    BRANCH=$DEFAULT_BRANCH
+    RTMP_PORT=1935
+    HTTP_PORT=8080
+    HLS_DIR=/var/www/stream/hls
+    HLS_FRAGMENT=2s
+    HLS_PLAYLIST=12s
+    REC_DIR=/var/rec
+    SEGMENT=15m
+    ALLOW_PUBLISH="127.0.0.1"
+    STAT_ALLOW="127.0.0.1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16"
+    REMOTE=""
+    REMOTE_PREFIX="video-archive"
+    RCLONE_FLAGS=""
+    LENS_URL=""
+    PROVIDER="gcp"
+    RETENTION_DAYS=7
+    HOLD_NGINX=yes
+    # shellcheck disable=SC1090
+    [ -f "$CONF" ] && . "$CONF"
+    return 0
+}
+
+# Same file is read by bash (source) and by systemd (EnvironmentFile):
+# KEY="value" only, no expansions.
+save_conf() {
+    mkdir -p "$CONF_DIR" "$CAM_DIR"
+    chmod 755 "$CONF_DIR"; chmod 700 "$CAM_DIR"
+    cat > "$CONF" <<EOF
+# streamer settings. After editing run:  sudo streamer apply
+# (KEY="value" only: this file is also read by systemd)
+
+# where the module source lives, and where 'streamer rebuild --pull' pulls from
+MODULE_SRC="$MODULE_SRC"
+REPO="$REPO"
+BRANCH="$BRANCH"
+
+RTMP_PORT="$RTMP_PORT"
+HTTP_PORT="$HTTP_PORT"
+
+# HLS live output: http://<server>:HTTP_PORT/hls/<camera>.m3u8
+HLS_DIR="$HLS_DIR"
+HLS_FRAGMENT="$HLS_FRAGMENT"
+HLS_PLAYLIST="$HLS_PLAYLIST"
+
+# recordings: REC_DIR/live (being written, FLV) -> REC_DIR/outbox/<camera>/*.mp4
+REC_DIR="$REC_DIR"
+SEGMENT="$SEGMENT"
+
+# space-separated IPs/CIDRs allowed to publish RTMP (local relays are 127.0.0.1)
+ALLOW_PUBLISH="$ALLOW_PUBLISH"
+# who may open http://<server>:HTTP_PORT/stat
+STAT_ALLOW="$STAT_ALLOW"
+
+# Upload (replaces the svs service). Each finished MP4 goes to
+#   REMOTE/REMOTE_PREFIX/<camera>/<YYYY-MM-DD>/<camera>-<unix>_<DDMMYYYY>_<HHMMSS>.mp4
+# REMOTE = rclone remote + bucket, e.g. "gcs:my-bucket". Empty = no upload,
+# MP4s stay in REC_DIR/outbox for your own uploader.
+REMOTE="$REMOTE"
+REMOTE_PREFIX="$REMOTE_PREFIX"
+RCLONE_FLAGS="$RCLONE_FLAGS"
+# Backend notified after each upload: POST LENS_URL/api/camera/archive/<camera>
+#   {"file_name": "...mp4", "dateTime": "<unix>", "provider": "PROVIDER"}
+# Empty = no API call.
+LENS_URL="$LENS_URL"
+PROVIDER="$PROVIDER"
+# delete files in outbox/failed older than N days (0 = never)
+RETENTION_DAYS="$RETENTION_DAYS"
+
+# keep apt from upgrading nginx under the module (use 'streamer upgrade-nginx')
+HOLD_NGINX="$HOLD_NGINX"
+EOF
+    chmod 644 "$CONF"
+}
+
+nginx_version() { nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1; }
+
+nginx_user() {
+    local u
+    u=$(awk '/^[[:space:]]*user[[:space:]]/ {gsub(";",""); print $2; exit}' "$NGINX_CONF" 2>/dev/null || true)
+    if [ -z "$u" ]; then
+        id www-data >/dev/null 2>&1 && u=www-data || u=nginx
+    fi
+    echo "$u"
+}
+
+modules_path() {
+    local p
+    p=$(nginx -V 2>&1 | grep -oP -- '--modules-path=\K\S+' || true)
+    echo "${p:-/usr/lib/nginx/modules}"
+}
+
+nginx_pkgs_installed() {
+    dpkg-query -W -f='${Package} ${Status}\n' 'nginx*' 2>/dev/null \
+        | awk '/install ok installed/ {print $1}' \
+        | grep -E '^nginx(-common|-core|-full|-light|-extras)?$' || true
+}
+
+# ------------------------------------------------------------- dependencies
+install_packages() {
+    log "installing packages"
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    command -v nginx >/dev/null || apt-get install -y -qq nginx
+    apt-get install -y -qq build-essential git curl ca-certificates xz-utils \
+        libpcre2-dev zlib1g-dev libssl-dev psmisc rclone >/dev/null || \
+    apt-get install -y -qq build-essential git curl ca-certificates xz-utils \
+        libpcre2-dev zlib1g-dev libssl-dev psmisc >/dev/null
+    # nginx < 1.21.5 only knows the old PCRE library
+    if dpkg --compare-versions "$(nginx_version)" lt 1.21.5; then
+        apt-get install -y -qq libpcre3-dev >/dev/null
+    fi
+    # the stock module would clash with ours ("already loaded")
+    if dpkg -s libnginx-mod-rtmp >/dev/null 2>&1; then
+        log "removing distro libnginx-mod-rtmp (no H.265 support)"
+        apt-mark unhold libnginx-mod-rtmp >/dev/null 2>&1 || true
+        apt-get remove -y -qq libnginx-mod-rtmp >/dev/null
+    fi
+}
+
+ffmpeg_version_ok() {   # $1 = ffmpeg binary
+    local v
+    v=$("$1" -version 2>/dev/null | head -1 | grep -oE 'version n?[0-9]+\.[0-9]+' | grep -oE '[0-9]+\.[0-9]+' || true)
+    [ -z "$v" ] && return 0              # git/nightly build: assume new
+    dpkg --compare-versions "$v" ge 6.1
+}
+
+# H.265 over RTMP needs ffmpeg >= 6.1
+install_ffmpeg() {
+    if command -v ffmpeg >/dev/null && ffmpeg_version_ok "$(command -v ffmpeg)"; then
+        log "ffmpeg OK: $(ffmpeg -version | head -1)"
+        return
+    fi
+    local cand
+    cand=$(apt-cache policy ffmpeg 2>/dev/null | awk '/Candidate:/ {print $2}' | sed 's/^[0-9]*://')
+    if [ -n "$cand" ] && [ "$cand" != "(none)" ] && dpkg --compare-versions "$cand" ge 6.1; then
+        log "installing ffmpeg $cand from apt"
+        apt-get install -y -qq ffmpeg >/dev/null
+    else
+        local arch tmp
+        arch=$(dpkg --print-architecture)
+        case "$arch" in amd64|arm64|armhf) ;; *) die "no static ffmpeg for $arch; install ffmpeg >= 6.1 manually" ;; esac
+        log "apt ffmpeg is too old (${cand:-none}); installing static ffmpeg for $arch to /usr/local/bin"
+        tmp=$(mktemp -d)
+        curl -fsSL -o "$tmp/ff.tar.xz" "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-${arch}-static.tar.xz"
+        tar xf "$tmp/ff.tar.xz" -C "$tmp"
+        install -m 755 "$tmp"/ffmpeg-*-static/ffmpeg "$tmp"/ffmpeg-*-static/ffprobe /usr/local/bin/
+        rm -rf "$tmp"
+        hash -r
+    fi
+    ffmpeg_version_ok "$(command -v ffmpeg)" || die "ffmpeg is still < 6.1"
+    log "ffmpeg: $(ffmpeg -version | head -1)"
+}
+
+# --------------------------------------------------------------- the module
+resolve_module_src() {
+    local here
+    here=$(dirname "$(dirname "$(script_path)")")
+    if [ -n "${OPT_SRC:-}" ]; then
+        MODULE_SRC=$(readlink -f "$OPT_SRC")
+    elif [ -n "$MODULE_SRC" ] && [ -f "$MODULE_SRC/ngx_rtmp.c" ]; then
+        :
+    elif [ -f "$here/ngx_rtmp.c" ]; then
+        MODULE_SRC=$here                          # script runs from a repo clone
+    else
+        MODULE_SRC=$OPT/src/nginx-rtmp-module
+        if [ ! -d "$MODULE_SRC/.git" ]; then
+            log "cloning $REPO ($BRANCH)"
+            mkdir -p "$OPT/src"
+            git clone -q -b "$BRANCH" "$REPO" "$MODULE_SRC"
+        fi
+    fi
+    [ -f "$MODULE_SRC/ngx_rtmp.c" ] || die "module source not found in $MODULE_SRC"
+    log "module source: $MODULE_SRC"
+}
+
+pull_module_src() {
+    [ -d "$MODULE_SRC/.git" ] || { warn "$MODULE_SRC is not a git clone, nothing to pull"; return; }
+    local owner
+    owner=$(stat -c %U "$MODULE_SRC")
+    log "git pull in $MODULE_SRC (as $owner)"
+    if [ "$owner" = root ]; then
+        git -C "$MODULE_SRC" pull --ff-only
+    else
+        sudo -u "$owner" git -C "$MODULE_SRC" pull --ff-only
+    fi
+}
+
+build_module() {
+    local ver src build args moddir so
+    ver=$(nginx_version)
+    [ -n "$ver" ] || die "nginx not found"
+    build=$OPT/build
+    src=$build/nginx-$ver
+    mkdir -p "$build"
+
+    if [ ! -f "$src/configure" ]; then
+        log "downloading nginx $ver source (headers only, nginx itself stays the apt one)"
+        curl -fsSL -o "$build/nginx-$ver.tar.gz" "https://nginx.org/download/nginx-$ver.tar.gz"
+        tar xzf "$build/nginx-$ver.tar.gz" -C "$build"
+    fi
+
+    log "building $MOD_NAME for nginx $ver ($(dpkg --print-architecture))"
+    (
+        cd "$src"
+        if nginx -V 2>&1 | grep -q -- --with-compat; then
+            ./configure --with-compat --add-dynamic-module="$MODULE_SRC" > "$build/configure.log" 2>&1
+        else
+            warn "nginx lacks --with-compat; using its exact configure arguments"
+            args=$(nginx -V 2>&1 | sed -n 's/^configure arguments: //p')
+            eval ./configure "$args" --add-dynamic-module="$MODULE_SRC" > "$build/configure.log" 2>&1
+        fi || { tail -20 "$build/configure.log"; exit 1; }
+        make -j"$(nproc)" modules > "$build/make.log" 2>&1 || { tail -30 "$build/make.log"; exit 1; }
+    ) || die "build failed (logs in $build)"
+
+    moddir=$(modules_path)
+    so=$moddir/$MOD_NAME
+    mkdir -p "$moddir"
+    [ -f "$so" ] && cp -p "$so" "$so.bak"
+    install -m 644 "$src/objs/$MOD_NAME" "$so"
+    echo "$ver" > "$OPT/module-built-for"
+    log "installed $so"
+}
+
+enable_module() {
+    local so line
+    so="$(modules_path)/$MOD_NAME"
+    line="load_module $so;"
+    if [ -d /etc/nginx/modules-enabled ] && grep -q 'modules-enabled' "$NGINX_CONF"; then
+        echo "$line" > /etc/nginx/modules-enabled/50-mod-streamer-rtmp.conf
+    elif ! grep -qF "$line" "$NGINX_CONF"; then
+        sed -i "1i $line" "$NGINX_CONF"          # nginx.org packages: top of nginx.conf
+    fi
+}
+
+# ------------------------------------------------------------ nginx config
+render_rtmp_conf() {
+    local ip
+    cat <<EOF
+# generated by streamer - edit /etc/streamer/streamer.conf and run 'streamer apply'
+rtmp {
+    server {
+        listen $RTMP_PORT;
+        chunk_size 4096;
+        max_message 16M;                 # big H.264 keyframes (default 1M drops the publisher)
+
+        application live {
+            live on;
+            wait_key on;                 # players start on a keyframe
+            meta copy;
+EOF
+    for ip in $ALLOW_PUBLISH; do echo "            allow publish $ip;"; done
+    cat <<EOF
+            deny publish all;
+            allow play all;
+
+            hls on;
+            hls_path $HLS_DIR;
+            hls_fragment $HLS_FRAGMENT;
+            hls_playlist_length $HLS_PLAYLIST;
+
+            record all;                  # audio + video
+            record_path $REC_DIR/live;
+            record_interval $SEGMENT;    # new file every $SEGMENT, cut on a keyframe
+            record_unique on;            # <camera>-<unix time>...
+            record_suffix _%d%m%Y_%H%M%S.flv;   # ..._<DDMMYYYY>_<HHMMSS>.flv (same names as svs used)
+        }
+    }
+}
+EOF
+}
+
+render_http_conf() {
+    local ip
+    cat <<EOF
+# generated by streamer - edit /etc/streamer/streamer.conf and run 'streamer apply'
+server {
+    listen $HTTP_PORT;
+
+    location /hls/ {
+        alias $HLS_DIR/;
+        types { application/vnd.apple.mpegurl m3u8; video/mp2t ts; }
+        add_header Cache-Control no-cache;
+        add_header Access-Control-Allow-Origin *;
+    }
+
+    location = /stat {
+        rtmp_stat all;
+EOF
+    for ip in $STAT_ALLOW; do echo "        allow $ip;"; done
+    cat <<EOF
+        deny all;
+    }
+}
+EOF
+}
+
+http_conf_path() {
+    if [ -d /etc/nginx/sites-enabled ] && grep -q 'sites-enabled' "$NGINX_CONF"; then
+        echo /etc/nginx/sites-available/streamer
+    else
+        echo /etc/nginx/conf.d/streamer.conf
+    fi
+}
+
+write_nginx_conf() {
+    local user http
+    user=$(nginx_user)
+    mkdir -p "$HLS_DIR" "$REC_DIR/live" "$REC_DIR/outbox" "$REC_DIR/failed"
+    chown "$user:$user" "$HLS_DIR" "$REC_DIR/live"
+
+    render_rtmp_conf > "$RTMP_CONF"
+    grep -qF "include $RTMP_CONF;" "$NGINX_CONF" || \
+        printf '\n# streamer: rtmp{} must be at top level\ninclude %s;\n' "$RTMP_CONF" >> "$NGINX_CONF"
+
+    http=$(http_conf_path)
+    render_http_conf > "$http"
+    [ "$http" = /etc/nginx/sites-available/streamer ] && \
+        ln -sf "$http" /etc/nginx/sites-enabled/streamer
+    return 0
+}
+
+nginx_test_restart() {
+    if ! nginx -t 2>/tmp/streamer-nginx-t.log; then
+        cat /tmp/streamer-nginx-t.log >&2
+        local so
+        so="$(modules_path)/$MOD_NAME"
+        if [ -f "$so.bak" ] && grep -q "$MOD_NAME" /tmp/streamer-nginx-t.log; then
+            warn "restoring previous module"
+            mv "$so.bak" "$so"
+        fi
+        die "nginx -t failed"
+    fi
+    systemctl enable -q nginx
+    systemctl restart nginx
+    log "nginx restarted"
+}
+
+# ------------------------------------------------- helper scripts + systemd
+write_helpers() {
+    mkdir -p "$OPT/bin"
+
+    cat > "$OPT/bin/relay" <<'EOF'
+#!/bin/bash
+# RTSP camera -> RTMP (nginx). Video is copied, never re-encoded.
+set -eu
+: "${CAMERA:?}" "${RTSP_URL:?}" "${RTMP_PORT:=1935}"
+M=(-map 0:v:0 -map '0:a:0?')
+case "${AUDIO:-aac}" in
+    aac)  A=(-c:a aac -b:a 64k -ar 44100) ;;   # G.711 etc. -> AAC (HLS needs AAC/MP3)
+    copy) A=(-c:a copy) ;;                     # camera already sends AAC
+    none) A=(-an); M=(-map 0:v:0) ;;
+    *)    echo "AUDIO must be aac|copy|none" >&2; exit 2 ;;
+esac
+exec ffmpeg -nostdin -hide_banner -loglevel warning \
+    -rtsp_transport "${RTSP_TRANSPORT:-tcp}" -timeout 10000000 -i "$RTSP_URL" \
+    "${M[@]}" -c:v copy "${A[@]}" \
+    -f flv "rtmp://127.0.0.1:${RTMP_PORT}/live/${CAMERA}"
+EOF
+
+    cat > "$OPT/bin/process-recordings" <<'EOF'
+#!/bin/bash
+# Finished FLV chunks -> MP4 (copy, no re-encode) -> outbox -> rclone (optional).
+set -u
+REC_DIR=${REC_DIR:-/var/rec}
+LIVE=$REC_DIR/live
+OUTBOX=$REC_DIR/outbox
+FAILED=$REC_DIR/failed
+mkdir -p "$OUTBOX" "$FAILED"
+shopt -s nullglob
+
+for f in "$LIVE"/*.flv; do
+    # nginx keeps a recording open until the chunk is cut or the stream stops
+    fuser -s "$f" 2>/dev/null && continue
+    [ -n "$(find "$f" -mmin -1)" ] && continue          # written in the last minute
+
+    if [ "$(stat -c %s "$f")" -lt 4096 ]; then          # header only (failed publish)
+        rm -f "$f"; continue
+    fi
+
+    base=$(basename "$f" .flv)                  # cam1-1764756900_03122026_101500
+    if [[ $base =~ ^(.+)-[0-9]+_[0-9]{8}_[0-9]{6}$ ]]; then
+        cam=${BASH_REMATCH[1]}
+    else
+        cam=${base%%-*}
+    fi
+    mkdir -p "$OUTBOX/$cam"
+    dest=$OUTBOX/$cam/$base.mp4
+
+    codec=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name \
+            -of csv=p=0 "$f" 2>/dev/null | head -1)
+    tag=()
+    [ "$codec" = hevc ] && tag=(-tag:v hvc1)            # 'hvc1' = playable on Apple devices
+
+    if ffmpeg -nostdin -v error -y -i "$f" -map 0 -c copy "${tag[@]}" \
+              -avoid_negative_ts make_zero -movflags +faststart -f mp4 "$dest.part" \
+       && [ -s "$dest.part" ]; then
+        mv "$dest.part" "$dest"
+        rm -f "$f"
+        echo "ready: $dest (${codec:-no video})"
+    else
+        rm -f "$dest.part"
+        mv "$f" "$FAILED/"
+        echo "remux failed, kept original: $FAILED/$(basename "$f")" >&2
+    fi
+done
+
+# ---- upload + backend update (replaces the svs service) ------------------
+#  bucket:  REMOTE/REMOTE_PREFIX/<camera>/<YYYY-MM-DD>/<file>.mp4
+#  backend: POST LENS_URL/api/camera/archive/<camera>
+#           {"file_name": "<file>.mp4", "dateTime": "<unix>", "provider": "PROVIDER"}
+#  Same delete rule as svs: once the upload succeeds the local file is deleted,
+#  whether or not the backend call worked. A failed backend call is logged to
+#  the journal and to REC_DIR/lens-failed.log (one JSON line, to replay later).
+#  A failed upload keeps the file; it is retried next run.
+if [ -n "${REMOTE:-}" ]; then
+    for f in "$OUTBOX"/*/*.mp4; do
+        name=$(basename "$f")
+        base=${name%.mp4}
+        cam=$(basename "$(dirname "$f")")
+        if [[ $base =~ -([0-9]+)_([0-9]{2})([0-9]{2})([0-9]{4})_[0-9]{6}$ ]]; then
+            unix=${BASH_REMATCH[1]}
+            day="${BASH_REMATCH[4]}-${BASH_REMATCH[3]}-${BASH_REMATCH[2]}"
+        else                                    # unexpected name: use file time
+            unix=$(stat -c %Y "$f")
+            day=$(date -d "@$unix" +%F)
+        fi
+        key="${REMOTE_PREFIX:+$REMOTE_PREFIX/}$cam/$day/$name"
+
+        # shellcheck disable=SC2086
+        if ! rclone copyto "$f" "$REMOTE/$key" ${RCLONE_FLAGS:-}; then
+            echo "upload failed: $name (kept, retry next run)" >&2
+            continue
+        fi
+        echo "uploaded: $REMOTE/$key"
+
+        if [ -n "${LENS_URL:-}" ]; then
+            url="${LENS_URL%/}/api/camera/archive/$cam"
+            body=$(printf '{"file_name":"%s","dateTime":"%s","provider":"%s"}' \
+                   "$name" "$unix" "${PROVIDER:-gcp}")
+            if out=$(curl -sS -f -m 20 -X POST \
+                        -H 'Content-Type: application/json' -H 'Accept: application/json' \
+                        -d "$body" "$url" 2>&1); then
+                echo "backend updated: $cam/$name"
+            else
+                echo "backend update failed: $name: $out" >&2
+                printf '%s\t%s\t%s\n' "$(date -Is)" "$url" "$body" >> "$REC_DIR/lens-failed.log"
+            fi
+        fi
+        rm -f "$f"
+    done
+    find "$OUTBOX" -mindepth 1 -type d -empty -delete 2>/dev/null
+fi
+
+if [ "${RETENTION_DAYS:-0}" -gt 0 ] 2>/dev/null; then
+    find "$OUTBOX" "$FAILED" -type f -mtime +"$RETENTION_DAYS" -print -delete \
+        | sed 's/^/expired: /'
+fi
+exit 0
+EOF
+    chmod 755 "$OPT/bin/relay" "$OPT/bin/process-recordings"
+
+    cat > "$UNIT_DIR/streamer-relay@.service" <<EOF
+[Unit]
+Description=streamer: RTSP relay for camera %i
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Environment=CAMERA=%i
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=$CONF
+EnvironmentFile=$CAM_DIR/%i.env
+ExecStart=$OPT/bin/relay
+Restart=always
+RestartSec=5
+DynamicUser=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    cat > "$UNIT_DIR/streamer-recordings.service" <<EOF
+[Unit]
+Description=streamer: convert finished recordings to MP4 and upload
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=$CONF
+ExecStart=$OPT/bin/process-recordings
+Nice=10
+IOSchedulingClass=idle
+EOF
+
+    cat > "$UNIT_DIR/streamer-recordings.timer" <<EOF
+[Unit]
+Description=streamer: process recordings every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable -q --now streamer-recordings.timer
+}
+
+hold_nginx() {
+    local pkgs
+    pkgs=$(nginx_pkgs_installed | tr '\n' ' ')
+    [ -n "$pkgs" ] || return 0
+    if [ "$HOLD_NGINX" = yes ]; then
+        # shellcheck disable=SC2086
+        apt-mark hold $pkgs >/dev/null && log "apt-mark hold: $pkgs"
+    fi
+}
+
+install_self() {
+    if [ "$(script_path)" != "$SELF_DST" ]; then
+        install -m 755 "$(script_path)" "$SELF_DST"
+    fi
+}
+
+cameras() { { find "$CAM_DIR" -maxdepth 1 -name '*.env' -printf '%f\n' 2>/dev/null || true; } | sed 's/\.env$//' | sort; }
+
+server_ip() { hostname -I 2>/dev/null | awk '{print $1}'; }
+
+# ------------------------------------------------------------------ commands
+cmd_install() {
+    need_root
+    command -v apt-get >/dev/null || die "this script needs a Debian/Ubuntu system (apt)"
+    command -v systemctl >/dev/null || die "this script needs systemd"
+    load_conf
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --src)           OPT_SRC=$2; shift ;;
+            --repo)          REPO=$2; MODULE_SRC=""; shift ;;
+            --branch)        BRANCH=$2; shift ;;
+            --rtmp-port)     RTMP_PORT=$2; shift ;;
+            --http-port)     HTTP_PORT=$2; shift ;;
+            --hls-dir)       HLS_DIR=$2; shift ;;
+            --rec-dir)       REC_DIR=$2; shift ;;
+            --segment)       SEGMENT=$2; shift ;;
+            --allow-publish) ALLOW_PUBLISH="127.0.0.1 $2"; shift ;;
+            --remote)        REMOTE=$2; shift ;;
+            --remote-prefix) REMOTE_PREFIX=$2; shift ;;
+            --lens-url)      LENS_URL=$2; shift ;;
+            --retention-days) RETENTION_DAYS=$2; shift ;;
+            --no-hold)       HOLD_NGINX=no ;;
+            *) die "unknown option $1 (see: streamer help)" ;;
+        esac
+        shift
+    done
+
+    install_packages
+    resolve_module_src
+    save_conf
+    build_module
+    enable_module
+    install_ffmpeg
+    write_nginx_conf
+    write_helpers
+    install_self
+    hold_nginx
+    nginx_test_restart
+
+    local c
+    for c in $(cameras); do systemctl restart "streamer-relay@$c"; done
+
+    cat <<EOF
+
+$(log "done")
+  Next:   sudo streamer add-camera cam1 'rtsp://USER:PASS@CAMERA_IP:554/...'
+  Watch:  http://$(server_ip):$HTTP_PORT/hls/cam1.m3u8   (VLC / ffplay)
+  Stats:  http://$(server_ip):$HTTP_PORT/stat
+  Files:  $REC_DIR/outbox/<camera>/*.mp4   (every $SEGMENT)
+  Upload: ${REMOTE:-not set - 'sudo rclone config', then 'sudo streamer set-remote gcs:BUCKET'}
+  Lens:   ${LENS_URL:-not set - 'sudo streamer set-lens http://BACKEND/'}
+EOF
+}
+
+cmd_add_camera() {
+    need_root; load_conf
+    local name=${1:-} url=${2:-} audio=aac transport=tcp
+    [ -n "$name" ] && [ -n "$url" ] || die "usage: streamer add-camera NAME RTSP_URL [--audio aac|copy|none] [--udp]"
+    shift 2
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --audio) audio=$2; shift ;;
+            --udp)   transport=udp ;;
+            *) die "unknown option $1" ;;
+        esac
+        shift
+    done
+    [[ $name =~ ^[A-Za-z0-9_-]+$ ]] || die "camera name: letters, digits, _ and - only"
+    [[ $url == rtsp://* || $url == rtsps://* ]] || die "URL must start with rtsp://"
+    [[ $url != *\'* ]] || die "URL must not contain a single quote"
+    case "$audio" in aac|copy|none) ;; *) die "--audio must be aac, copy or none" ;; esac
+
+    mkdir -p "$CAM_DIR"; chmod 700 "$CAM_DIR"
+    umask 077
+    cat > "$CAM_DIR/$name.env" <<EOF
+RTSP_URL='$url'
+AUDIO=$audio
+RTSP_TRANSPORT=$transport
+EOF
+    systemctl enable -q "streamer-relay@$name"
+    systemctl restart "streamer-relay@$name"
+    log "camera $name started"
+    echo "  HLS:  http://$(server_ip):$HTTP_PORT/hls/$name.m3u8  (first segments after ~${HLS_FRAGMENT})"
+    echo "  log:  sudo streamer logs $name"
+}
+
+cmd_remove_camera() {
+    need_root
+    local name=${1:?usage: streamer remove-camera NAME}
+    systemctl disable -q --now "streamer-relay@$name" 2>/dev/null || true
+    rm -f "$CAM_DIR/$name.env"
+    log "camera $name removed (its recordings are kept)"
+}
+
+cmd_list() {
+    local c
+    printf '%-14s %-10s %s\n' CAMERA RELAY SOURCE
+    for c in $(cameras); do
+        printf '%-14s %-10s %s\n' "$c" "$(systemctl is-active "streamer-relay@$c" 2>/dev/null || true)" \
+            "$(sed -n "s/^RTSP_URL='\(.*\)'$/\1/p" "$CAM_DIR/$c.env" 2>/dev/null | sed -E 's#(rtsps?://)[^@/]*@#\1***@#')"
+    done
+}
+
+cmd_status() {
+    set +e +o pipefail
+    load_conf
+    echo "nginx:            $(systemctl is-active nginx) (version $(nginx_version), module built for $(cat $OPT/module-built-for 2>/dev/null || echo '?'))"
+    echo "recordings timer: $(systemctl is-active streamer-recordings.timer)"
+    echo "upload:           ${REMOTE:-<none>}${REMOTE:+/${REMOTE_PREFIX:+$REMOTE_PREFIX/}<camera>/<date>/}"
+    echo "backend (Lens):   ${LENS_URL:-<none>}"
+    echo "backend failures: $(wc -l < "$REC_DIR/lens-failed.log" 2>/dev/null || echo 0) (see $REC_DIR/lens-failed.log)"
+    echo
+    cmd_list
+    echo
+    local stat
+    stat=$(curl -s --max-time 3 "http://127.0.0.1:$HTTP_PORT/stat" || true)
+    if [ -n "$stat" ]; then
+        echo "live streams (from /stat):"
+        echo "$stat" | tr -d '\n' | sed 's#<stream>#\n<stream>#g' | grep '^<stream>' | while read -r s; do
+            n=$(echo "$s" | grep -oP '<name>\K[^<]+' | head -1)
+            c=$(echo "$s" | grep -oP '<video>.*?<codec>\K[^<]+' | head -1)
+            w=$(echo "$s" | grep -oP '<width>\K[0-9]+' | head -1)
+            h=$(echo "$s" | grep -oP '<height>\K[0-9]+' | head -1)
+            b=$(echo "$s" | grep -oP '<bw_video>\K[0-9]+' | head -1)
+            printf '  %-12s %-5s %sx%s  %s kbit/s\n' "$n" "${c:--}" "${w:-?}" "${h:-?}" "$(( ${b:-0} / 1000 ))"
+        done
+    fi
+    echo
+    echo "recording now:    $(find "$REC_DIR/live" -name '*.flv' 2>/dev/null | wc -l) file(s) in $REC_DIR/live"
+    echo "waiting upload:   $(find "$REC_DIR/outbox" -name '*.mp4' 2>/dev/null | wc -l) file(s) in $REC_DIR/outbox"
+    echo "failed remux:     $(find "$REC_DIR/failed" -type f 2>/dev/null | wc -l) file(s) in $REC_DIR/failed"
+    echo "disk free:        $(df -h --output=avail "$REC_DIR" 2>/dev/null | tail -1 | tr -d ' ')"
+}
+
+cmd_logs() {
+    case "${1:-}" in
+        ""|nginx)   exec tail -f /var/log/nginx/error.log ;;
+        recordings) exec journalctl -u streamer-recordings -f ;;
+        *)          exec journalctl -u "streamer-relay@$1" -f ;;
+    esac
+}
+
+cmd_apply() {
+    need_root; load_conf
+    save_conf
+    write_nginx_conf
+    write_helpers
+    nginx_test_restart
+    local c
+    for c in $(cameras); do systemctl restart "streamer-relay@$c"; done
+    log "applied"
+}
+
+cmd_set_remote() {
+    need_root; load_conf
+    REMOTE=${1?usage: streamer set-remote REMOTE:bucket   (empty string to disable)}
+    save_conf
+    if [ -n "$REMOTE" ]; then
+        rclone lsf --max-depth 1 "$REMOTE" >/dev/null 2>&1 \
+            && log "remote reachable: $REMOTE" \
+            || warn "cannot list $REMOTE yet (check 'sudo rclone config'); uploads will retry every minute"
+    fi
+}
+
+cmd_set_lens() {
+    need_root; load_conf
+    LENS_URL=${1?usage: streamer set-lens http://BACKEND/   (empty string to disable)}
+    save_conf
+    [ -n "$LENS_URL" ] && log "backend: POST ${LENS_URL%/}/api/camera/archive/<camera> after each upload"
+    return 0
+}
+
+cmd_rebuild() {
+    need_root; load_conf
+    [ "${1:-}" = --pull ] && { resolve_module_src; pull_module_src; }
+    resolve_module_src
+    build_module
+    enable_module
+    nginx_test_restart
+}
+
+cmd_upgrade_nginx() {
+    need_root; load_conf
+    local pkgs
+    pkgs=$(nginx_pkgs_installed | tr '\n' ' ')
+    # shellcheck disable=SC2086
+    apt-mark unhold $pkgs >/dev/null
+    apt-get update -qq
+    # nginx restarts with the old module and may fail until the rebuild below
+    # shellcheck disable=SC2086
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --only-upgrade $pkgs || true
+    resolve_module_src
+    build_module
+    enable_module
+    hold_nginx
+    nginx_test_restart
+}
+
+cmd_uninstall() {
+    need_root; load_conf
+    local c pkgs
+    for c in $(cameras); do systemctl disable -q --now "streamer-relay@$c" 2>/dev/null || true; done
+    systemctl disable -q --now streamer-recordings.timer 2>/dev/null || true
+    rm -f "$UNIT_DIR/streamer-relay@.service" "$UNIT_DIR/streamer-recordings.service" "$UNIT_DIR/streamer-recordings.timer"
+    systemctl daemon-reload
+    rm -f "$RTMP_CONF" /etc/nginx/sites-enabled/streamer /etc/nginx/sites-available/streamer \
+          /etc/nginx/conf.d/streamer.conf /etc/nginx/modules-enabled/50-mod-streamer-rtmp.conf
+    sed -i "\#include $RTMP_CONF;#d; \#^\# streamer: rtmp{} must be at top level#d; \#load_module .*/$MOD_NAME;#d" "$NGINX_CONF"
+    rm -f "$(modules_path)/$MOD_NAME" "$(modules_path)/$MOD_NAME.bak"
+    pkgs=$(nginx_pkgs_installed | tr '\n' ' ')
+    # shellcheck disable=SC2086
+    [ -n "$pkgs" ] && apt-mark unhold $pkgs >/dev/null
+    nginx -t && systemctl restart nginx
+    rm -rf "$OPT" "$SELF_DST"
+    if [ "${1:-}" = --purge ]; then
+        rm -rf "$CONF_DIR"
+        log "removed (settings and camera list deleted; recordings in $REC_DIR kept)"
+    else
+        log "removed (settings kept in $CONF_DIR, recordings kept in $REC_DIR)"
+    fi
+}
+
+cmd_render() {   # print generated nginx config (also used for testing)
+    load_conf
+    echo "### $RTMP_CONF"; render_rtmp_conf
+    echo; echo "### $(http_conf_path 2>/dev/null || echo http)"; render_http_conf
+}
+
+cmd_help() {
+    cat <<'EOF'
+streamer: RTSP cameras -> nginx-rtmp (H.264/H.265) -> HLS + 15-min MP4 recordings -> cloud
+
+  sudo ./deploy/streamer.sh install [options]   first install / re-install (run from repo clone)
+      --src DIR            module source directory (default: the repo this script is in)
+      --repo URL --branch B  clone the module from git instead
+      --segment 15m        recording chunk length          --rec-dir /var/rec
+      --http-port 8080     HLS + /stat port                --hls-dir /var/www/stream/hls
+      --rtmp-port 1935     RTMP port
+      --allow-publish "IP .."  extra RTMP publishers (OBS, encoders) besides 127.0.0.1
+      --remote gcs:BUCKET  rclone upload target            --remote-prefix video-archive
+      --lens-url URL       backend to notify after upload  --retention-days 7
+      --no-hold            don't apt-mark hold nginx
+
+  sudo streamer add-camera NAME RTSP_URL [--audio aac|copy|none] [--udp]
+  sudo streamer remove-camera NAME
+  streamer list | status
+  sudo streamer logs [NAME|nginx|recordings]
+  sudo streamer set-remote gcs:BUCKET               ("" disables upload)
+  sudo streamer set-lens http://BACKEND/            ("" disables the API call)
+  sudo streamer apply                                after editing /etc/streamer/streamer.conf
+  sudo streamer rebuild [--pull]                     rebuild module (--pull: git pull first)
+  sudo streamer upgrade-nginx                        apt upgrade nginx + rebuild module
+  sudo streamer uninstall [--purge]                  recordings are always kept
+  streamer render                                    print the generated nginx config
+EOF
+}
+
+main() {
+    local cmd=${1:-help}
+    [ $# -gt 0 ] && shift
+    case "$cmd" in
+        install)        cmd_install "$@" ;;
+        add-camera)     cmd_add_camera "$@" ;;
+        remove-camera)  cmd_remove_camera "$@" ;;
+        list)           cmd_list ;;
+        status)         cmd_status ;;
+        logs)           cmd_logs "$@" ;;
+        apply)          cmd_apply ;;
+        set-remote)     cmd_set_remote "$@" ;;
+        set-lens)       cmd_set_lens "$@" ;;
+        rebuild)        cmd_rebuild "$@" ;;
+        upgrade-nginx)  cmd_upgrade_nginx ;;
+        uninstall)      cmd_uninstall "$@" ;;
+        render)         cmd_render ;;
+        help|-h|--help) cmd_help ;;
+        *) die "unknown command '$cmd' (see: streamer help)" ;;
+    esac
+}
+
+main "$@"
