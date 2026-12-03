@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 #
-# streamer: nginx (apt) + H.265-capable nginx-rtmp-module + RTSP camera relays
-#           + 15-minute MP4 recordings + optional cloud upload (rclone).
+# streamer: nginx (apt) + H.265-capable nginx-rtmp-module, encoders push RTMP
+#           with any stream key -> HLS + 15-minute MP4 recordings -> GCS + backend.
 #
 # Works on Debian/Ubuntu/Raspberry Pi OS, amd64 / arm64 / armhf.
 #
 #   sudo ./deploy/streamer.sh install            # first time (run from the repo clone)
-#   sudo streamer add-camera cam1 'rtsp://user:pass@192.168.1.64:554/Streaming/Channels/101'
+#   push:  rtmp://<server>/live/<stream key>
 #   sudo streamer status
 #   sudo streamer help                           # all commands
 #
@@ -25,6 +25,9 @@ NGINX_CONF=/etc/nginx/nginx.conf
 MOD_NAME=ngx_rtmp_module.so
 DEFAULT_REPO=https://github.com/Ravindra4444/nginx-rtmp-module.git
 DEFAULT_BRANCH=master
+GCS_KEY=$CONF_DIR/gcs-key.json
+# rclone remotes + credentials live here (root-only), never in the git repo
+export RCLONE_CONFIG=$CONF_DIR/rclone.conf
 
 # ------------------------------------------------------------------ helpers
 log()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
@@ -47,13 +50,17 @@ load_conf() {
     HLS_PLAYLIST=12s
     REC_DIR=/var/rec
     SEGMENT=15m
-    ALLOW_PUBLISH="127.0.0.1"
+    APP="live"
+    ALLOW_PUBLISH="127.0.0.1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16"
     STAT_ALLOW="127.0.0.1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16"
     REMOTE=""
     REMOTE_PREFIX="video-archive"
     RCLONE_FLAGS=""
     LENS_URL=""
     PROVIDER="gcp"
+    RECORDING="on"
+    UPLOAD="on"
+    LENS="on"
     RETENTION_DAYS=7
     HOLD_NGINX=yes
     # shellcheck disable=SC1090
@@ -87,7 +94,11 @@ HLS_PLAYLIST="$HLS_PLAYLIST"
 REC_DIR="$REC_DIR"
 SEGMENT="$SEGMENT"
 
-# space-separated IPs/CIDRs allowed to publish RTMP (local relays are 127.0.0.1)
+# Encoders push to rtmp://<server>:RTMP_PORT/APP/<stream key>.
+# The stream key becomes the HLS name, the recording name and the bucket folder.
+APP="$APP"
+# Space-separated IPs/CIDRs allowed to publish (default: local network only).
+# "all" = anyone who can reach the port.
 ALLOW_PUBLISH="$ALLOW_PUBLISH"
 # who may open http://<server>:HTTP_PORT/stat
 STAT_ALLOW="$STAT_ALLOW"
@@ -104,6 +115,14 @@ RCLONE_FLAGS="$RCLONE_FLAGS"
 # Empty = no API call.
 LENS_URL="$LENS_URL"
 PROVIDER="$PROVIDER"
+
+# on/off switches (also: sudo streamer recording|upload|lens on|off)
+#   RECORDING off: nginx stops writing recordings (live HLS keeps working)
+#   UPLOAD off:    MP4s wait in REC_DIR/outbox until it is switched on again
+#   LENS off:      upload continues, the backend is not called
+RECORDING="$RECORDING"
+UPLOAD="$UPLOAD"
+LENS="$LENS"
 # delete files in outbox/failed older than N days (0 = never)
 RETENTION_DAYS="$RETENTION_DAYS"
 
@@ -141,7 +160,14 @@ install_packages() {
     log "installing packages"
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    command -v nginx >/dev/null || apt-get install -y -qq nginx
+    if ! command -v nginx >/dev/null; then
+        log "nginx not installed: installing it from apt"
+        apt-get install -y -qq nginx >/dev/null
+    elif ! dpkg -S "$(readlink -f "$(command -v nginx)")" >/dev/null 2>&1; then
+        die "$(command -v nginx) is not from an apt package (self-built nginx?). This script
+       configures the apt nginx (/etc/nginx, systemd 'nginx'). Remove the other nginx
+       from PATH or stop it, then run again."
+    fi
     apt-get install -y -qq build-essential git curl ca-certificates xz-utils \
         libpcre2-dev zlib1g-dev libssl-dev psmisc rclone >/dev/null || \
     apt-get install -y -qq build-essential git curl ca-certificates xz-utils \
@@ -284,14 +310,18 @@ rtmp {
         chunk_size 4096;
         max_message 16M;                 # big H.264 keyframes (default 1M drops the publisher)
 
-        application live {
+        application $APP {
             live on;
             wait_key on;                 # players start on a keyframe
             meta copy;
 EOF
-    for ip in $ALLOW_PUBLISH; do echo "            allow publish $ip;"; done
+    if [[ " $ALLOW_PUBLISH " == *" all "* ]]; then
+        echo "            allow publish all;"
+    else
+        for ip in $ALLOW_PUBLISH; do echo "            allow publish $ip;"; done
+        echo "            deny publish all;"
+    fi
     cat <<EOF
-            deny publish all;
             allow play all;
 
             hls on;
@@ -299,11 +329,15 @@ EOF
             hls_fragment $HLS_FRAGMENT;
             hls_playlist_length $HLS_PLAYLIST;
 
-            record all;                  # audio + video
+            record $( [ "$RECORDING" = off ] && echo off || echo all );                  # all = audio + video (RECORDING switch)
             record_path $REC_DIR/live;
             record_interval $SEGMENT;    # new file every $SEGMENT, cut on a keyframe
             record_unique on;            # <camera>-<unix time>...
             record_suffix _%d%m%Y_%H%M%S.flv;   # ..._<DDMMYYYY>_<HHMMSS>.flv (same names as svs used)
+
+            # your own directives (on_publish, exec, push, ...): put *.conf files in
+            # $CONF_DIR/rtmp-app.d/ - they survive 'streamer apply'
+            include $CONF_DIR/rtmp-app.d/*.conf;
         }
     }
 }
@@ -343,9 +377,40 @@ http_conf_path() {
     fi
 }
 
+# Refuse to install next to another RTMP setup (two rtmp{} blocks, a second
+# load_module, or another server on our HTTP port would break nginx).
+preflight_nginx() {
+    local dump hits
+    dump=$(nginx -T 2>/dev/null) || return 0      # invalid config: nginx -t reports it later
+    hits=$(printf '%s\n' "$dump" | awk -v ours="$RTMP_CONF" -v port="$HTTP_PORT" '
+        /^# configuration file / { f = $4; sub(/:$/, "", f); n = split(f, a, "/"); base = a[n]; next }
+        f != ours && /^[[:space:]]*rtmp[[:space:]]*\{/ { print "  rtmp {} block       in " f }
+        base != "50-mod-streamer-rtmp.conf" && /^[[:space:]]*load_module[^;]*ngx_rtmp_module/ {
+            print "  load_module (rtmp)  in " f }
+        base != "streamer" && base != "streamer.conf" && f != ours && $0 ~ "^[[:space:]]*listen[[:space:]]+([^;]*:)?" port "([[:space:];]|$)" {
+            print "  listen " port "         in " f }
+    ' | sort -u)
+    [ -z "$hits" ] && return 0
+    printf '\033[1;31merror:\033[0m this nginx already has an RTMP/streaming setup that would clash:\n%s\n' "$hits" >&2
+    cat >&2 <<EOF
+
+  Move it out of the way first (back up, then remove/disable those parts), e.g. for
+  the setup from APT-NGINX-RTSP-HLS.md:
+      sudo cp -a /etc/nginx /etc/nginx.bak-\$(date +%F)
+      sudo rm -f /etc/nginx/modules-enabled/50-mod-rtmp.conf
+      sudo sed -i '\#include /etc/nginx/rtmp.conf;#d' /etc/nginx/nginx.conf
+      sudo rm -f /etc/nginx/sites-enabled/stream
+  Settings you want to keep (app name, publish IPs, paths) -> streamer.conf options;
+  extra directives (on_publish, exec_*, push) -> $CONF_DIR/rtmp-app.d/custom.conf
+  Then run the install again.  (docs/STREAMER-INSTALL.md section 3.1)
+EOF
+    exit 1
+}
+
 write_nginx_conf() {
     local user http
     user=$(nginx_user)
+    mkdir -p "$CONF_DIR/rtmp-app.d"
     mkdir -p "$HLS_DIR" "$REC_DIR/live" "$REC_DIR/outbox" "$REC_DIR/failed"
     chown "$user:$user" "$HLS_DIR" "$REC_DIR/live"
 
@@ -395,7 +460,7 @@ esac
 exec ffmpeg -nostdin -hide_banner -loglevel warning \
     -rtsp_transport "${RTSP_TRANSPORT:-tcp}" -timeout 10000000 -i "$RTSP_URL" \
     "${M[@]}" -c:v copy "${A[@]}" \
-    -f flv "rtmp://127.0.0.1:${RTMP_PORT}/live/${CAMERA}"
+    -f flv "rtmp://127.0.0.1:${RTMP_PORT}/${APP:-live}/${CAMERA}"
 EOF
 
     cat > "$OPT/bin/process-recordings" <<'EOF'
@@ -453,7 +518,7 @@ done
 #  whether or not the backend call worked. A failed backend call is logged to
 #  the journal and to REC_DIR/lens-failed.log (one JSON line, to replay later).
 #  A failed upload keeps the file; it is retried next run.
-if [ -n "${REMOTE:-}" ]; then
+if [ -n "${REMOTE:-}" ] && [ "${UPLOAD:-on}" = on ]; then
     for f in "$OUTBOX"/*/*.mp4; do
         name=$(basename "$f")
         base=${name%.mp4}
@@ -474,7 +539,7 @@ if [ -n "${REMOTE:-}" ]; then
         fi
         echo "uploaded: $REMOTE/$key"
 
-        if [ -n "${LENS_URL:-}" ]; then
+        if [ -n "${LENS_URL:-}" ] && [ "${LENS:-on}" = on ]; then
             url="${LENS_URL%/}/api/camera/archive/$cam"
             body=$(printf '{"file_name":"%s","dateTime":"%s","provider":"%s"}' \
                    "$name" "$unix" "${PROVIDER:-gcp}")
@@ -527,6 +592,7 @@ Description=streamer: convert finished recordings to MP4 and upload
 [Service]
 Type=oneshot
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=RCLONE_CONFIG=$RCLONE_CONFIG
 EnvironmentFile=$CONF
 ExecStart=$OPT/bin/process-recordings
 Nice=10
@@ -585,6 +651,7 @@ cmd_install() {
             --rec-dir)       REC_DIR=$2; shift ;;
             --segment)       SEGMENT=$2; shift ;;
             --allow-publish) ALLOW_PUBLISH="127.0.0.1 $2"; shift ;;
+            --app)           APP=$2; shift ;;
             --remote)        REMOTE=$2; shift ;;
             --remote-prefix) REMOTE_PREFIX=$2; shift ;;
             --lens-url)      LENS_URL=$2; shift ;;
@@ -596,6 +663,7 @@ cmd_install() {
     done
 
     install_packages
+    preflight_nginx
     resolve_module_src
     save_conf
     build_module
@@ -613,11 +681,11 @@ cmd_install() {
     cat <<EOF
 
 $(log "done")
-  Next:   sudo streamer add-camera cam1 'rtsp://USER:PASS@CAMERA_IP:554/...'
-  Watch:  http://$(server_ip):$HTTP_PORT/hls/cam1.m3u8   (VLC / ffplay)
+  Push:   rtmp://$(server_ip):$RTMP_PORT/$APP/<stream key>   (allowed from: $ALLOW_PUBLISH)
+  Watch:  http://$(server_ip):$HTTP_PORT/hls/<stream key>.m3u8   (VLC / ffplay)
   Stats:  http://$(server_ip):$HTTP_PORT/stat
-  Files:  $REC_DIR/outbox/<camera>/*.mp4   (every $SEGMENT)
-  Upload: ${REMOTE:-not set - 'sudo rclone config', then 'sudo streamer set-remote gcs:BUCKET'}
+  Files:  $REC_DIR/outbox/<stream key>/*.mp4   (every $SEGMENT)
+  Upload: ${REMOTE:-not set - 'sudo streamer set-gcs KEY.json BUCKET'}
   Lens:   ${LENS_URL:-not set - 'sudo streamer set-lens http://BACKEND/'}
 EOF
 }
@@ -676,8 +744,9 @@ cmd_status() {
     load_conf
     echo "nginx:            $(systemctl is-active nginx) (version $(nginx_version), module built for $(cat $OPT/module-built-for 2>/dev/null || echo '?'))"
     echo "recordings timer: $(systemctl is-active streamer-recordings.timer)"
-    echo "upload:           ${REMOTE:-<none>}${REMOTE:+/${REMOTE_PREFIX:+$REMOTE_PREFIX/}<camera>/<date>/}"
-    echo "backend (Lens):   ${LENS_URL:-<none>}"
+    echo "recording:        $RECORDING  (every $SEGMENT)"
+    echo "upload:           $UPLOAD  -> ${REMOTE:-<no remote set>}${REMOTE:+/${REMOTE_PREFIX:+$REMOTE_PREFIX/}<camera>/<date>/}"
+    echo "backend (Lens):   $LENS  -> ${LENS_URL:-<no URL set>}"
     echo "backend failures: $(wc -l < "$REC_DIR/lens-failed.log" 2>/dev/null || echo 0) (see $REC_DIR/lens-failed.log)"
     echo
     cmd_list
@@ -712,6 +781,7 @@ cmd_logs() {
 
 cmd_apply() {
     need_root; load_conf
+    preflight_nginx
     save_conf
     write_nginx_conf
     write_helpers
@@ -721,6 +791,24 @@ cmd_apply() {
     log "applied"
 }
 
+# reload: new nginx config for new connections, running streams continue
+cmd_reload() {
+    need_root
+    nginx -t || die "nginx -t failed, nothing reloaded"
+    systemctl reload nginx
+    log "nginx reloaded (streams already publishing keep the old settings until they reconnect)"
+}
+
+# restart: everything, now (publishers are disconnected for a moment)
+cmd_restart() {
+    need_root; load_conf
+    nginx -t || die "nginx -t failed, nothing restarted"
+    systemctl restart nginx
+    systemctl restart streamer-recordings.timer
+    local c; for c in $(cameras); do systemctl restart "streamer-relay@$c"; done
+    log "restarted nginx + recordings timer (encoders reconnect on their own if set to)"
+}
+
 cmd_set_remote() {
     need_root; load_conf
     REMOTE=${1?usage: streamer set-remote REMOTE:bucket   (empty string to disable)}
@@ -728,8 +816,60 @@ cmd_set_remote() {
     if [ -n "$REMOTE" ]; then
         rclone lsf --max-depth 1 "$REMOTE" >/dev/null 2>&1 \
             && log "remote reachable: $REMOTE" \
-            || warn "cannot list $REMOTE yet (check 'sudo rclone config'); uploads will retry every minute"
+            || warn "cannot list $REMOTE yet (for GCS use 'sudo streamer set-gcs KEY.json BUCKET'); uploads retry every minute"
     fi
+}
+
+# GCS in one step: key file -> /etc/streamer/gcs-key.json, rclone remote "gcs"
+# in /etc/streamer/rclone.conf, REMOTE="gcs:BUCKET". Nothing goes into git.
+cmd_set_gcs() {
+    need_root; load_conf
+    local key=${1:-} bucket=${2:-}
+    [ -n "$key" ] && [ -n "$bucket" ] || die "usage: streamer set-gcs /path/to/service-account.json BUCKET"
+    [ -f "$key" ] || die "key file not found: $key"
+    grep -q '"type": *"service_account"' "$key" || warn "$key does not look like a service-account key"
+    mkdir -p "$CONF_DIR"
+    install -m 600 -o root -g root "$key" "$GCS_KEY"
+    rclone config delete gcs >/dev/null 2>&1 || true
+    rclone config create gcs "google cloud storage" \
+        service_account_file "$GCS_KEY" bucket_policy_only true --non-interactive >/dev/null 2>&1 \
+    || rclone config create gcs "google cloud storage" \
+        service_account_file "$GCS_KEY" bucket_policy_only true </dev/null >/dev/null
+    chmod 600 "$RCLONE_CONFIG"
+    REMOTE="gcs:$bucket"
+    save_conf
+    log "key installed to $GCS_KEY, rclone remote 'gcs' in $RCLONE_CONFIG"
+    if rclone lsf --max-depth 1 "$REMOTE" >/dev/null 2>&1; then
+        log "bucket reachable: $REMOTE  (uploads: $UPLOAD)"
+    else
+        warn "cannot list $REMOTE: check the bucket name and that the service account has"
+        warn "'Storage Object Admin' (or Creator + Viewer) on it. Uploads retry every minute."
+    fi
+    echo "  You can now delete the original key file: rm $key"
+}
+
+# on/off switches
+cmd_toggle() {
+    need_root; load_conf
+    local what=$1 val=${2:-}
+    case "$val" in on|off) ;; *) die "usage: streamer $what on|off" ;; esac
+    case "$what" in
+        recording)
+            RECORDING=$val; save_conf
+            write_nginx_conf
+            nginx -t 2>/dev/null || die "nginx -t failed"
+            systemctl reload nginx
+            # a running stream keeps its old setting until it reconnects
+            local c; for c in $(cameras); do systemctl restart "streamer-relay@$c"; done
+            log "recording $val (camera relays reconnected; other publishers apply it on reconnect)" ;;
+        upload)
+            UPLOAD=$val; save_conf
+            [ "$val" = off ] && log "upload off: MP4s wait in $REC_DIR/outbox (deleted after ${RETENTION_DAYS} days if still off)" \
+                             || log "upload on: waiting files go out within a minute" ;;
+        lens)
+            LENS=$val; save_conf
+            log "backend calls $val" ;;
+    esac
 }
 
 cmd_set_lens() {
@@ -798,30 +938,38 @@ cmd_render() {   # print generated nginx config (also used for testing)
 
 cmd_help() {
     cat <<'EOF'
-streamer: RTSP cameras -> nginx-rtmp (H.264/H.265) -> HLS + 15-min MP4 recordings -> cloud
+streamer: RTMP push (H.264/H.265) -> nginx-rtmp -> HLS + 15-min MP4 recordings -> GCS + backend
+
+  Encoders push to  rtmp://<server>/live/<stream key>   (any key, no registration)
 
   sudo ./deploy/streamer.sh install [options]   first install / re-install (run from repo clone)
-      --src DIR            module source directory (default: the repo this script is in)
-      --repo URL --branch B  clone the module from git instead
+      --app live           RTMP application name (rtmp://server/<app>/<key>)
+      --allow-publish "IP/CIDR .."  who may push (default: local networks; "all" = anyone)
       --segment 15m        recording chunk length          --rec-dir /var/rec
       --http-port 8080     HLS + /stat port                --hls-dir /var/www/stream/hls
       --rtmp-port 1935     RTMP port
-      --allow-publish "IP .."  extra RTMP publishers (OBS, encoders) besides 127.0.0.1
-      --remote gcs:BUCKET  rclone upload target            --remote-prefix video-archive
+      --remote gcs:BUCKET  upload target                   --remote-prefix video-archive
       --lens-url URL       backend to notify after upload  --retention-days 7
+      --src DIR | --repo URL --branch B   module source (default: this repo clone)
       --no-hold            don't apt-mark hold nginx
 
-  sudo streamer add-camera NAME RTSP_URL [--audio aac|copy|none] [--udp]
-  sudo streamer remove-camera NAME
-  streamer list | status
-  sudo streamer logs [NAME|nginx|recordings]
-  sudo streamer set-remote gcs:BUCKET               ("" disables upload)
-  sudo streamer set-lens http://BACKEND/            ("" disables the API call)
-  sudo streamer apply                                after editing /etc/streamer/streamer.conf
+  streamer status                                    what is running, live streams, queues
+  sudo streamer logs [nginx|recordings]
+
+  sudo streamer set-gcs KEY.json BUCKET              GCS key + upload target (secrets stay in /etc/streamer)
+  sudo streamer set-lens http://BACKEND/             backend URL ("" = no API call)
+  sudo streamer recording|upload|lens on|off         switches, take effect immediately
+
+  sudo streamer apply        after editing /etc/streamer/streamer.conf (regenerate config + restart)
+  sudo streamer reload       nginx config reload, running streams keep going
+  sudo streamer restart      restart nginx + recordings timer (streams reconnect)
   sudo streamer rebuild [--pull]                     rebuild module (--pull: git pull first)
   sudo streamer upgrade-nginx                        apt upgrade nginx + rebuild module
   sudo streamer uninstall [--purge]                  recordings are always kept
   streamer render                                    print the generated nginx config
+
+  optional, only to PULL from RTSP cameras that cannot push RTMP:
+  sudo streamer add-camera NAME RTSP_URL [--audio aac|copy|none]  |  remove-camera NAME  |  list
 EOF
 }
 
@@ -836,8 +984,12 @@ main() {
         status)         cmd_status ;;
         logs)           cmd_logs "$@" ;;
         apply)          cmd_apply ;;
+        reload)         cmd_reload ;;
+        restart)        cmd_restart ;;
         set-remote)     cmd_set_remote "$@" ;;
         set-lens)       cmd_set_lens "$@" ;;
+        set-gcs)        cmd_set_gcs "$@" ;;
+        recording|upload|lens) cmd_toggle "$cmd" "$@" ;;
         rebuild)        cmd_rebuild "$@" ;;
         upgrade-nginx)  cmd_upgrade_nginx ;;
         uninstall)      cmd_uninstall "$@" ;;
