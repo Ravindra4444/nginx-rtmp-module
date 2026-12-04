@@ -28,6 +28,9 @@ DEFAULT_BRANCH=master
 GCS_KEY=$CONF_DIR/gcs-key.json
 # rclone remotes + credentials live here (root-only), never in the git repo
 export RCLONE_CONFIG=$CONF_DIR/rclone.conf
+# Don't list/create the bucket before uploading: a service account that may only
+# write objects (Storage Object Creator, like svs needed) must still be able to upload.
+export RCLONE_GCS_NO_CHECK_BUCKET=true
 
 # ------------------------------------------------------------------ helpers
 log()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
@@ -572,7 +575,7 @@ if [ -n "${REMOTE:-}" ] && [ "${UPLOAD:-on}" = on ]; then
         key="${REMOTE_PREFIX:+$REMOTE_PREFIX/}$cam/$day/$name"
 
         # shellcheck disable=SC2086
-        if ! rclone copyto "$f" "$REMOTE/$key" ${RCLONE_FLAGS:-}; then
+        if ! rclone copyto --no-check-dest "$f" "$REMOTE/$key" ${RCLONE_FLAGS:-}; then
             echo "upload failed: $name (kept, retry next run)" >&2
             continue
         fi
@@ -632,6 +635,7 @@ Description=streamer: convert finished recordings to MP4 and upload
 Type=oneshot
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=RCLONE_CONFIG=$RCLONE_CONFIG
+Environment=RCLONE_GCS_NO_CHECK_BUCKET=true
 EnvironmentFile=$CONF
 ExecStart=$OPT/bin/process-recordings
 Nice=10
@@ -853,9 +857,7 @@ cmd_set_remote() {
     REMOTE=${1?usage: streamer set-remote REMOTE:bucket   (empty string to disable)}
     save_conf
     if [ -n "$REMOTE" ]; then
-        rclone lsf --max-depth 1 "$REMOTE" >/dev/null 2>&1 \
-            && log "remote reachable: $REMOTE" \
-            || warn "cannot list $REMOTE yet (for GCS use 'sudo streamer set-gcs KEY.json BUCKET'); uploads retry every minute"
+        gcs_test
     fi
 }
 
@@ -878,13 +880,46 @@ cmd_set_gcs() {
     REMOTE="gcs:$bucket"
     save_conf
     log "key installed to $GCS_KEY, rclone remote 'gcs' in $RCLONE_CONFIG"
-    if rclone lsf --max-depth 1 "$REMOTE" >/dev/null 2>&1; then
-        log "bucket reachable: $REMOTE  (uploads: $UPLOAD)"
-    else
-        warn "cannot list $REMOTE: check the bucket name and that the service account has"
-        warn "'Storage Object Admin' (or Creator + Viewer) on it. Uploads retry every minute."
-    fi
+    gcs_test
     echo "  You can now delete the original key file: rm $key"
+}
+
+# Test what the recordings job really does: upload one small object (and remove
+# it again if allowed). Prints rclone's own error and a hint when it fails.
+gcs_test() {
+    local tmp out sa obj="${REMOTE_PREFIX:+$REMOTE_PREFIX/}.streamer-write-test"
+    tmp=$(mktemp); echo "streamer upload test $(date -u +%FT%TZ)" > "$tmp"
+    sa=$(sed -n 's/.*"client_email": *"\([^"]*\)".*/\1/p' "$GCS_KEY" 2>/dev/null)
+    if out=$(rclone copyto --no-check-dest "$tmp" "$REMOTE/$obj" 2>&1); then
+        log "upload test OK: wrote $REMOTE/$obj as ${sa:-service account}  (uploads: $UPLOAD)"
+        rclone deletefile "$REMOTE/$obj" >/dev/null 2>&1 \
+            || echo "  (could not delete the test object - fine with Object Creator; remove it by hand)"
+        rclone lsf --max-depth 1 "$REMOTE" >/dev/null 2>&1 \
+            || echo "  note: listing is not allowed (no Object Viewer) - not needed for uploads"
+    else
+        warn "upload test FAILED for $REMOTE as ${sa:-?}. rclone said:"
+        printf '%s\n' "$out" | grep -v '^\s*$' | tail -5 | sed 's/^/    /' >&2
+        case "$out" in
+            *invalid_grant*|*JWT*|*"Invalid JWT"*)
+                warn "the key was rejected: check the clock ('timedatectl'; a Pi without network time is"
+                warn "often far off) and that the key wasn't deleted in Cloud Console" ;;
+            *403*|*Forbidden*|*AccessDenied*|*"does not have"*)
+                warn "permission denied: give ${sa:-the service account} 'Storage Object Creator' (or Admin)"
+                warn "on bucket '${REMOTE#gcs:}' (bucket > Permissions > Grant access)" ;;
+            *404*|*"not exist"*|*notFound*)
+                warn "bucket '${REMOTE#gcs:}' not found: use the name only, without gs:// or a path" ;;
+            *"no such host"*|*timeout*|*"dial tcp"*)
+                warn "no connection to storage.googleapis.com: check DNS / internet / proxy" ;;
+        esac
+        warn "uploads retry every minute; fix the cause, then run: sudo streamer test-gcs"
+    fi
+    rm -f "$tmp"
+}
+
+cmd_test_gcs() {
+    need_root; load_conf
+    [ -n "$REMOTE" ] || die "no upload target set: sudo streamer set-gcs KEY.json BUCKET"
+    gcs_test
 }
 
 # on/off switches
@@ -997,6 +1032,7 @@ streamer: RTMP push (H.264/H.265) -> nginx-rtmp -> HLS + 15-min MP4 recordings -
   sudo streamer logs [nginx|recordings]
 
   sudo streamer set-gcs KEY.json BUCKET              GCS key + upload target (secrets stay in /etc/streamer)
+  sudo streamer test-gcs                             upload a test object, show the real error if any
   sudo streamer set-lens http://BACKEND/             backend URL ("" = no API call)
   sudo streamer recording|upload|lens on|off         switches, take effect immediately
 
@@ -1029,6 +1065,7 @@ main() {
         set-remote)     cmd_set_remote "$@" ;;
         set-lens)       cmd_set_lens "$@" ;;
         set-gcs)        cmd_set_gcs "$@" ;;
+        test-gcs)       cmd_test_gcs ;;
         recording|upload|lens) cmd_toggle "$cmd" "$@" ;;
         rebuild)        cmd_rebuild "$@" ;;
         upgrade-nginx)  cmd_upgrade_nginx ;;
