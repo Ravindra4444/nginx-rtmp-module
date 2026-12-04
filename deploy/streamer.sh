@@ -994,7 +994,11 @@ main() {
         upgrade-nginx)  cmd_upgrade_nginx ;;
         uninstall)      cmd_uninstall "$@" ;;
         render)         cmd_render ;;
-        help|-h|--help) cmd_help ;;
+        help|-h|--help)
+            cmd_help
+            if [ "$cmd" = help ] && [ ! -f "$CONF" ]; then
+                printf '\n>>> Nothing installed yet. To install, run:\n    sudo %s install\n' "$0"
+            fi ;;
         *) die "unknown command '$cmd' (see: streamer help)" ;;
     esac
 }
